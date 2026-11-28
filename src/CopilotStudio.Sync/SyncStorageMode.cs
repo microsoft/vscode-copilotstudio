@@ -16,4 +16,9 @@ public enum SyncStorageMode
     /// Workspaces live in process memory.
     /// </summary>
     InMemory = 1,
+
+    /// <summary>
+    /// Workspaces on disk, with writes held in memory while an overlay is active.
+    /// </summary>
+    Overlay = 2,
 }

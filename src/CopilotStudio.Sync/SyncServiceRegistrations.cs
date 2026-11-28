@@ -44,6 +44,11 @@ public static class SyncServiceRegistrations
         {
             services.AddSingleton<IFileAccessorFactory>(_ => new InMemoryFileAccessorFactory(requireSession: true));
         }
+        else if (storageMode == SyncStorageMode.Overlay)
+        {
+            services.AddSingleton<OverlayFileAccessorFactory>();
+            services.AddSingleton<IFileAccessorFactory>(serviceProvider => serviceProvider.GetRequiredService<OverlayFileAccessorFactory>());
+        }
         else
         {
             services.AddSingleton<IFileAccessorFactory, FileAccessorFactory>();
