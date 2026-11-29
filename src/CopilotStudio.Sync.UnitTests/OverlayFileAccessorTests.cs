@@ -184,10 +184,38 @@ public sealed class OverlayFileAccessorTests : IDisposable
 
         Assert.Equal("new-content", Read(accessor, "knowledge/files/Doc.txt"));
         Assert.False(accessor.Exists(new AgentFilePath("staged.tmp")));
+        Assert.Equal(["knowledge/files/Doc.txt"], ListPaths(accessor, "knowledge/files", "*"));
         Assert.Throws<FileNotFoundException>(() => accessor.Replace(new AgentFilePath("staged.tmp"), new AgentFilePath("knowledge/files/Doc.txt")));
         Assert.Throws<FileNotFoundException>(() => accessor.Replace(new AgentFilePath("never-existed.tmp"), new AgentFilePath("knowledge/files/Other.txt")));
         Assert.Equal("new-content", Read(accessor, "knowledge/files/Doc.txt"));
         Assert.False(accessor.Exists(new AgentFilePath("knowledge/files/Other.txt")));
+        Assert.Equal(diskBefore, ReadDisk(_workspacePath));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Replace_WhenTheCopyFails_KeepsTheTargetAndLeavesNoStagingFile(bool targetWritesThrough)
+    {
+        WriteOnDisk(_workspacePath, "staged.txt", "new-content");
+        WriteOnDisk(_workspacePath, "collection/Doc.txt", "old-content");
+        var diskBefore = ReadDisk(_workspacePath);
+        var inner = new Mock<IFileAccessorFactory>();
+        inner.Setup(factory => factory.Create(It.IsAny<DirectoryPath>())).Returns((DirectoryPath root) => new FailingReadAccessor(new FileAccessorFactory().Create(root), "staged.txt"));
+        var factory = new OverlayFileAccessorFactory(inner.Object);
+
+        using var overlay = factory.Begin();
+        if (targetWritesThrough)
+        {
+            overlay.WriteThrough(_workspace.GetChildDirectoryPath("collection"));
+        }
+
+        var accessor = factory.Create(_workspace);
+
+        Assert.Throws<IOException>(() => accessor.Replace(new AgentFilePath("staged.txt"), new AgentFilePath("collection/Doc.txt")));
+        Assert.Equal("old-content", Read(accessor, "collection/Doc.txt"));
+        Assert.True(accessor.Exists(new AgentFilePath("staged.txt")));
+        Assert.Equal(["collection/Doc.txt"], ListPaths(accessor, "collection", "*"));
         Assert.Equal(diskBefore, ReadDisk(_workspacePath));
     }
 
@@ -520,6 +548,7 @@ public sealed class OverlayFileAccessorTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_workspacePath, "moved.txt")));
         Assert.Equal("staged-on-disk", Read(workspace, "moved.txt"));
         Assert.Equal("renamed-on-disk", File.ReadAllText(Path.Combine(_workspacePath, "nested", "collection", "renamed.txt")));
+        Assert.Equal(["nested/collection/.mcs/cache.json", "nested/collection/renamed.txt"], ListPaths(workspace, "nested/collection", "*"));
 
         workspace.DeleteDirectory(new AgentFilePath("nested"));
 
@@ -531,6 +560,30 @@ public sealed class OverlayFileAccessorTests : IDisposable
 
         Assert.Equal("again", File.ReadAllText(Path.Combine(_workspacePath, "nested", "collection", "again.txt")));
         Assert.Equal(["nested/collection/again.txt"], ListPaths(workspace, "nested", "*"));
+    }
+
+    [Fact]
+    public void WriteThrough_DiscardsAWriteStillOpenWhenItBegins()
+    {
+        WriteOnDisk(_workspacePath, "collection/notes.txt", "on-disk");
+        var collectionRoot = _workspace.GetChildDirectoryPath("collection");
+
+        using var overlay = _factory.Begin();
+        var workspace = _factory.Create(_workspace);
+        using (var pendingChange = workspace.OpenWrite(new AgentFilePath("collection/notes.txt")))
+        using (var pendingAddition = workspace.OpenWrite(new AgentFilePath("collection/added.txt")))
+        {
+            pendingChange.Write(Encoding.UTF8.GetBytes("held"));
+            pendingAddition.Write(Encoding.UTF8.GetBytes("held"));
+            overlay.WriteThrough(collectionRoot);
+        }
+
+        Assert.Equal("on-disk", Read(workspace, "collection/notes.txt"));
+        Assert.Equal("on-disk", Read(_factory.Create(collectionRoot), "notes.txt"));
+        Assert.False(workspace.Exists(new AgentFilePath("collection/added.txt")));
+        Assert.Equal(["collection/notes.txt"], ListPaths(workspace, "collection", "*"));
+        Assert.Equal("on-disk", File.ReadAllText(Path.Combine(_workspacePath, "collection", "notes.txt")));
+        Assert.False(File.Exists(Path.Combine(_workspacePath, "collection", "added.txt")));
     }
 
     [Fact]
@@ -798,5 +851,86 @@ public sealed class OverlayFileAccessorTests : IDisposable
         }
 
         return disk;
+    }
+
+    private sealed class FailingReadAccessor : IFileAccessor
+    {
+        private readonly IFileAccessor _inner;
+        private readonly string _failingPath;
+
+        public FailingReadAccessor(IFileAccessor inner, string failingPath)
+        {
+            _inner = inner;
+            _failingPath = failingPath;
+        }
+
+        public bool Exists(AgentFilePath path) => _inner.Exists(path);
+
+        public void CreateHiddenDirectory(AgentFilePath path) => _inner.CreateHiddenDirectory(path);
+
+        public Stream OpenWrite(AgentFilePath path) => _inner.OpenWrite(path);
+
+        public Stream OpenRead(AgentFilePath path) => path.ToString() == _failingPath ? new FailsAfterFirstReadStream(_inner.OpenRead(path)) : _inner.OpenRead(path);
+
+        public void Delete(AgentFilePath path) => _inner.Delete(path);
+
+        public void DeleteDirectory(AgentFilePath path) => _inner.DeleteDirectory(path);
+
+        public void Replace(AgentFilePath sourcePath, AgentFilePath targetPath) => _inner.Replace(sourcePath, targetPath);
+
+        public IEnumerable<AgentFilePath> ListFiles(string? relativeFolder = null, string filePattern = "*.*") => _inner.ListFiles(relativeFolder, filePattern);
+    }
+
+    private sealed class FailsAfterFirstReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private bool _read;
+
+        public FailsAfterFirstReadStream(Stream inner) => _inner = inner;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_read)
+            {
+                throw new IOException("The disk stopped answering mid-copy.");
+            }
+
+            _read = true;
+            return _inner.Read(buffer, offset, Math.Min(count, 3));
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 }

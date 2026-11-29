@@ -212,7 +212,7 @@ public sealed class WorkspaceOverlay : IDisposable
     {
         lock (this.gate)
         {
-            if (!this.ended)
+            if (!this.ended && !this.IsAtOrUnderAny(key, this.writeThroughDirectories))
             {
                 this.SetFile(key, new HeldFile(content, length));
             }
@@ -410,6 +410,8 @@ public sealed class WorkspaceOverlay : IDisposable
 
 internal sealed class OverlayFileAccessor : IFileAccessor
 {
+    private const string ReplaceStagingSuffix = ".replace.tmp";
+
     private readonly IFileAccessor inner;
 
     private readonly DirectoryPath root;
@@ -500,10 +502,23 @@ internal sealed class OverlayFileAccessor : IFileAccessor
             return;
         }
 
+        var stagingPath = new AgentFilePath($"{targetPath}.{Guid.NewGuid():N}{ReplaceStagingSuffix}");
         using (var source = this.OpenRead(sourcePath))
-        using (var target = this.OpenWrite(targetPath))
         {
-            source.CopyTo(target);
+            try
+            {
+                using (var staging = this.OpenWrite(stagingPath))
+                {
+                    source.CopyTo(staging);
+                }
+
+                this.Replace(stagingPath, targetPath);
+            }
+            catch
+            {
+                this.Delete(stagingPath);
+                throw;
+            }
         }
 
         if (!this.overlay.SamePath(sourceKey, targetKey))
