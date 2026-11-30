@@ -9,6 +9,8 @@ internal static class ReadOnlyComponents
 {
     internal const string SummaryPrefix = "Read-only components:";
 
+    internal const string TypeNumbersMessage = "Couldn't read the environment's component type names, so read-only components show their type numbers.";
+
     private const long LastLegacyComponentType = 8;
     private const long LastKnownComponentType = 20;
 

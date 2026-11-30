@@ -1415,9 +1415,9 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         {
             return await labelOperations.GetComponentTypeLabelsAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is DataverseRequestException or HttpRequestException)
+        catch (Exception exception) when (exception is DataverseRequestException or HttpRequestException || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            _syncProgress.Report("Couldn't read the environment's component type names, so read-only components show their type numbers.");
+            _syncProgress.Report(ReadOnlyComponents.TypeNumbersMessage);
             return ImmutableDictionary<long, string>.Empty;
         }
     }
@@ -1961,6 +1961,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         }
 
         WriteCloudCache(fileAccessor, refreshedSnapshot);
+        ReadOnlyComponentRecord.Merge(fileAccessor, refreshedSnapshot);
         await WriteChangeTokenAsync(fileAccessor, remoteChangeset, cancellationToken).ConfigureAwait(false);
         return WithFreshIdsForDeletedComponents(workspaceDefinition, remoteChangeset);
     }
@@ -4620,6 +4621,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         var cachedSnapshot = ReadCloudCacheSnapshot(fileAccessor);
         var (definition, deletedComponents) = UpdateCloudCache(fileAccessor, changeset, cloudFlowMetadata, aiPrompts, agentId, preserveExistingAIModelDefinitions: true, cachedSnapshot: cachedSnapshot);
         await UpdateWorkspaceDirectoryAsync(fileAccessor, workspaceFolder, changeset, definition, deletedComponents, dataverseClient, cancellationToken, previousCloudSnapshot: cachedSnapshot).ConfigureAwait(false);
+        ReadOnlyComponentRecord.Merge(fileAccessor, definition);
         await WriteChangeTokenAsync(fileAccessor, changeset, cancellationToken).ConfigureAwait(false);
         return definition;
     }
@@ -5013,6 +5015,8 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
             }
         }
 
+        await DeleteFilesOfDeletedReadOnlyComponentsAsync(fileAccessor, updatedDefinition, deletedComponents, isCliAgent, cancellationToken).ConfigureAwait(false);
+
         // Project environment variables as environmentvariables/*.mcs.yml
         await WriteEnvironmentVariablesAsync(fileAccessor, previousCloudSnapshot, updatedDefinition, groundingDefinition, changeset, thisSchema, dataverseClient, cancellationToken).ConfigureAwait(false);
         WriteReferenceBaseline(fileAccessor, workspaceFolder, groundingDefinition);
@@ -5106,6 +5110,41 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
     private static IEnumerable<BotComponentBase> GetAuthoredComponents(DefinitionBase definition) => definition.Components.Where(component => !CacheOnlyComponents.IsCacheOnly(component)).GroupBy(component => component.SchemaNameString, StringComparer.Ordinal).Select(group => group.Last());
 
     private static bool IsWrittenToWorkspace(BotComponentBase component, DefinitionBase definition) => !CacheOnlyComponents.IsCacheOnly(component) && !(definition is BotDefinition && component.ParentBotComponentCollectionId.HasValue);
+
+    private async Task DeleteFilesOfDeletedReadOnlyComponentsAsync(IFileAccessor fileAccessor, DefinitionBase definition, IReadOnlyList<BotComponentBase> deletedComponents, bool isCliAgent, CancellationToken cancellationToken)
+    {
+        var deletedReadOnlyComponents = deletedComponents.Where(component => !CacheOnlyComponents.HasFileProjection(component)).ToList();
+        if (deletedReadOnlyComponents.Count == 0)
+        {
+            return;
+        }
+
+        var deletedReadOnlyDefinition = definition.WithComponents(deletedReadOnlyComponents);
+        var botName = GetSchemaName(definition);
+        foreach (var file in ListUnclaimedComponentFiles(fileAccessor, definition, isCliAgent).ToList())
+        {
+            BotElement? element;
+            try
+            {
+                element = McsYamlValidator.Deserialize(await fileAccessor.ReadStringAsync(file, cancellationToken).ConfigureAwait(false), typeof(BotElement), null);
+            }
+            catch (Exception failure) when (IsUnreadableFileFailure(failure))
+            {
+                continue;
+            }
+
+            if (element != null && CacheOnlyComponents.HasUnreadableCloudCopy(element, file, deletedReadOnlyDefinition, _pathResolver, botName, isCliAgent ? AuthoringShape.CliCopilot : AuthoringShape.Classic))
+            {
+                fileAccessor.Delete(file);
+            }
+        }
+    }
+
+    private IEnumerable<AgentFilePath> ListUnclaimedComponentFiles(IFileAccessor fileAccessor, DefinitionBase definition, bool isCliAgent)
+    {
+        var claimedPaths = definition.Components.Where(CacheOnlyComponents.HasFileProjection).Select(component => ResolveOnDiskComponentPath(fileAccessor, new AgentFilePath(_pathResolver.GetComponentPath(component, definition)), component, definition).ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return (isCliAgent ? CliComponentFolders.SelectMany(folder => fileAccessor.ListFiles(folder, "*" + McsFileExtension).Where(file => IsDirectMcsComponentFile(file, folder))) : fileAccessor.ListFiles(filePattern: "*" + McsFileExtension)).Where(file => !claimedPaths.Contains(file.ToString()));
+    }
 
     private static async Task<HashSet<string>> GetManagedEnvironmentVariableNamesAsync(ISyncDataverseClient dataverseClient, IReadOnlyCollection<string> schemaNames, CancellationToken cancellationToken) => new HashSet<string>(schemaNames.Count > 0 && dataverseClient is IEnvironmentVariableOperations environmentVariableOperations ? (await environmentVariableOperations.GetEnvironmentVariableDefinitionsBySchemaNamesAsync(schemaNames, cancellationToken).ConfigureAwait(false)).Where(definition => definition.IsManaged).Select(definition => definition.SchemaName) : Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
 
@@ -8978,49 +9017,38 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
     /// </summary>
     private void ScanForNewCliFiles(IFileAccessor fileAccessor, DefinitionBase definition, List<BotComponentBase> updatedComponents, HashSet<string> existingSchemaNames, HashSet<string> droppedSchemaNames, List<WorkspaceDiagnostic> readDiagnostics, SyncDiagnosticsCollector? diagnostics, CancellationToken cancellationToken)
     {
-        var knownPaths = definition.Components.Where(CacheOnlyComponents.HasFileProjection).Select(component => ResolveOnDiskComponentPath(fileAccessor, new AgentFilePath(_pathResolver.GetComponentPath(component, definition)), component, definition).ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
-
         var projectionContext = new ProjectionContext(GetSchemaName(definition));
         var newComponentFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var folder in CliComponentFolders)
+        foreach (var file in ListUnclaimedComponentFiles(fileAccessor, definition, isCliAgent: true))
         {
-            foreach (var file in fileAccessor.ListFiles(folder, "*" + McsFileExtension))
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string yaml;
+            BotElement? element;
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                using var stream = fileAccessor.OpenRead(file);
+                using var sr = new StreamReader(stream, Encoding.UTF8);
+                yaml = sr.ReadToEnd();
+                element = McsYamlValidator.Deserialize(yaml, typeof(BotElement), null);
+            }
+            catch (Exception failure) when (IsUnreadableFileFailure(failure))
+            {
+                readDiagnostics.Add(WorkspaceDiagnostic.FromException(file.ToString(), failure));
+                AddUnreadableNewFile(diagnostics, file);
+                continue;
+            }
 
-                // Allowlist: only a direct .mcs.yml child of a component folder.
-                if (!IsDirectMcsComponentFile(file, folder) || knownPaths.Contains(file.ToString()))
-                {
-                    continue;
-                }
+            if (element == null || ReportIfReadOnlyFile(element, file, definition, projectionContext.BotName, AuthoringShape.CliCopilot))
+            {
+                continue;
+            }
 
-                string yaml;
-                BotElement? element;
-                try
-                {
-                    using var stream = fileAccessor.OpenRead(file);
-                    using var sr = new StreamReader(stream, Encoding.UTF8);
-                    yaml = sr.ReadToEnd();
-                    element = McsYamlValidator.Deserialize(yaml, typeof(BotElement), null);
-                }
-                catch (Exception failure) when (IsUnreadableFileFailure(failure))
-                {
-                    readDiagnostics.Add(WorkspaceDiagnostic.FromException(file.ToString(), failure));
-                    AddUnreadableNewFile(diagnostics, file);
-                    continue;
-                }
-
-                if (element == null || ReportIfReadOnlyFile(element, file, definition, projectionContext.BotName, AuthoringShape.CliCopilot))
-                {
-                    continue;
-                }
-
-                var (component, error) = _fileParser.CompileFile(file, element, projectionContext, AuthoringShape.CliCopilot, SkillLayout.ParseMetadata(yaml).SchemaName);
-                if (component != null && error == null)
-                {
-                    AddNewComponent(updatedComponents, existingSchemaNames, droppedSchemaNames, newComponentFiles, readDiagnostics, component, file);
-                }
+            var (component, error) = _fileParser.CompileFile(file, element, projectionContext, AuthoringShape.CliCopilot, SkillLayout.ParseMetadata(yaml).SchemaName);
+            if (component != null && error == null)
+            {
+                AddNewComponent(updatedComponents, existingSchemaNames, droppedSchemaNames, newComponentFiles, readDiagnostics, component, file);
             }
         }
     }

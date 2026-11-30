@@ -30,6 +30,9 @@ public class LegacyOrUnknownComponentSyncTests
     private const string FutureActionSetting = "futureSetting: keep-me";
     private const string TopicWithFutureActionText = ReadableTopicText + "    - kind: FutureAction\n      id: futureAction\n      " + FutureActionSetting + "\n";
     private const string FutureTopicSchemaName = AgentSchemaName + ".topic.WithFutureAction";
+    private const string ConnectedAgentToolSchemaName = AgentSchemaName + ".tool.connected-agent.Helper";
+    private const string ConnectedAgentToolText = "kind: ConnectedAgentTool\nhistoryType:\n  kind: ConversationHistory\nbotSchemaName: cr123_helper\n";
+    private const string UnreadableRecordText = "{\"truncated";
 
     private static readonly BotComponentReusePolicy[] ReusePolicies = [BotComponentReusePolicy.Public, BotComponentReusePolicy.None];
 
@@ -46,6 +49,12 @@ public class LegacyOrUnknownComponentSyncTests
         Preview,
         Pull,
         Push,
+    }
+
+    public enum LabelReadFailure
+    {
+        Denied,
+        TimedOut,
     }
 
     public static IEnumerable<object[]> KindsPoliciesAndShapes => from kind in Enum.GetValues<UnreadableComponent>() from reusePolicy in ReusePolicies from isCliAgent in new[] { false, true } select new object[] { kind, reusePolicy, isCliAgent };
@@ -178,7 +187,7 @@ public class LegacyOrUnknownComponentSyncTests
         var dataverse = CreateDataverse().Dataverse;
         var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateBotEntity(), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), unknownKind }, new TestSyncProgress(progress));
         MakeReadableInTheCache(fileAccessor, unknownKind);
-        WriteText(fileAccessor, ReadOnlyComponentRecord.RecordPath, "{\"truncated");
+        WriteText(fileAccessor, ReadOnlyComponentRecord.RecordPath, UnreadableRecordText);
         var localDefinition = await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None);
         var saves = CaptureSaves(island);
 
@@ -200,7 +209,7 @@ public class LegacyOrUnknownComponentSyncTests
         var dataverse = CreateDataverse().Dataverse;
         var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateBotEntity(), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), unknownKind, collectionCopy.Build() }, new TestSyncProgress(progress));
         MakeReadableInTheCache(fileAccessor, unknownKind);
-        WriteText(fileAccessor, ReadOnlyComponentRecord.RecordPath, "{\"truncated");
+        WriteText(fileAccessor, ReadOnlyComponentRecord.RecordPath, UnreadableRecordText);
         var localDefinition = await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None);
         progress.Clear();
 
@@ -222,6 +231,47 @@ public class LegacyOrUnknownComponentSyncTests
         Assert.Throws<IOException>(() => ReadOnlyComponentRecord.Write(new ReplaceFailingFileAccessor(fileAccessor), new BotDefinition().WithComponents(new BotComponentBase[] { CreateLegacyComponent(InsertedLegacySchemaName, BotComponentReusePolicy.None) })));
 
         Assert.Equal(previousRecord, ReadText(fileAccessor, ReadOnlyComponentRecord.RecordPath));
+    }
+
+    [Fact]
+    public async Task Push_WhenTheSaveResponseBringsAnUnreadableComponent_RecordsItWithTheEarlierOnesSoAnUpdateNeverPushesTheirDeletes()
+    {
+        var recorded = CreateUnreadableComponent(UnreadableComponent.UnknownTopLevelKind, BotComponentReusePolicy.None);
+        var returned = CreateUnreadableComponent(UnreadableComponent.UnknownTopLevelKind, BotComponentReusePolicy.None, inserted: true);
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneWithUnreadableComponentAsync(recorded, isCliAgent: false, dataverse);
+        MakeReadableInTheCache(fileAccessor, recorded);
+
+        await PushAnEditWhoseSaveResponseAddsAsync(synchronizer, fileAccessor, island, workspace, dataverse, returned);
+
+        await AssertAPushAfterAnUpdateDeletesNothingAsync(synchronizer, fileAccessor, island, workspace, dataverse, returned);
+    }
+
+    [Fact]
+    public async Task Push_WhenARefreshBringsAnUnreadableComponentAndTheRetryFails_RecordsItSoAnUpdateNeverPushesItsDelete()
+    {
+        var returned = CreateUnreadableComponent(UnreadableComponent.UnknownTopLevelKind, BotComponentReusePolicy.None, inserted: true);
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity) });
+        ReplaceText(fileAccessor, FindTopicPath(fileAccessor), "Topic.unused", "Topic.edited");
+        island.SetupSequence(service => service.SaveChangesAsync(It.IsAny<AuthoringOperationContextBase>(), It.IsAny<PvaComponentChangeSet>(), It.IsAny<CancellationToken>())).ThrowsAsync(PushConcurrencyRetryTests.MakeConcurrencyException()).ThrowsAsync(new IOException("The connection dropped."));
+        SetupRemoteChanges(island, CreateChangeSet("token-2", new[] { new BotComponentInsert(returned) }));
+
+        await Assert.ThrowsAsync<IOException>(async () => await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None)));
+
+        await AssertAPushAfterAnUpdateDeletesNothingAsync(synchronizer, fileAccessor, island, workspace, dataverse, returned);
+    }
+
+    [Fact]
+    public async Task Push_WithARecordThatCannotBeRead_LeavesItForTheNextPullToRebuild()
+    {
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneWithUnreadableComponentAsync(CreateUnreadableComponent(UnreadableComponent.UnknownTopLevelKind, BotComponentReusePolicy.None), isCliAgent: false, dataverse);
+        WriteText(fileAccessor, ReadOnlyComponentRecord.RecordPath, UnreadableRecordText);
+
+        await PushAnEditWhoseSaveResponseAddsAsync(synchronizer, fileAccessor, island, workspace, dataverse, CreateUnreadableComponent(UnreadableComponent.UnknownTopLevelKind, BotComponentReusePolicy.None, inserted: true));
+
+        Assert.Equal(UnreadableRecordText, ReadText(fileAccessor, ReadOnlyComponentRecord.RecordPath));
     }
 
     [Fact]
@@ -275,6 +325,28 @@ public class LegacyOrUnknownComponentSyncTests
         Assert.True(fileAccessor.Exists(topicPath));
         Assert.DoesNotContain(saves.SelectMany(save => save.BotComponentChanges), change => change is BotComponentUpsert);
         Assert.Contains(CacheOnlyComponents.DescribeReadOnlyFile(topicPath.ToString()), progress);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LocalFileWhoseUnreadableCloudCopyIsDeletedInTheCloud_IsDeletedAndNeverRecreated(bool isCliAgent)
+    {
+        var tool = CreateDialogComponent(ConnectedAgentToolSchemaName, ConnectedAgentToolText);
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateAgentEntity(isCliAgent), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), tool });
+        var toolPath = Assert.Single(GetWorkspaceFiles(fileAccessor), file => file.Value.Contains("kind: ConnectedAgentTool", StringComparison.Ordinal)).Key;
+        var unreadableTool = CreateUnreadableCopy(tool);
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(unreadableTool) }));
+        var filesBeforeTheDelete = GetWorkspaceFiles(fileAccessor);
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-3", new[] { new BotComponentDelete(unreadableTool.Id, unreadableTool.Version) }));
+        var saves = CaptureSaves(island);
+
+        await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
+
+        Assert.Contains(toolPath, filesBeforeTheDelete.Keys);
+        Assert.Equal(filesBeforeTheDelete.Where(file => file.Key != toolPath).ToDictionary(file => file.Key, file => file.Value), GetWorkspaceFiles(fileAccessor));
+        Assert.Empty(saves.SelectMany(save => save.BotComponentChanges));
     }
 
     [Theory]
@@ -346,18 +418,31 @@ public class LegacyOrUnknownComponentSyncTests
         labelClient.As<IComponentTypeLabelOperations>().Verify(operations => operations.GetComponentTypeLabelsAsync(It.IsAny<CancellationToken>()), Times.Exactly(expectedReads));
     }
 
-    [Fact]
-    public async Task ListReadOnlyComponents_WhenTypeLabelsCannotBeRead_ShowsTheTypeNumberAndSaysWhy()
+    [Theory]
+    [InlineData(LabelReadFailure.Denied)]
+    [InlineData(LabelReadFailure.TimedOut)]
+    public async Task ListReadOnlyComponents_WhenTypeLabelsCannotBeRead_ShowsTheTypeNumberAndSaysWhy(LabelReadFailure failure)
     {
         var progress = new List<string>();
-        var (synchronizer, _, _, workspace) = await CloneAsync(CreateDataverse().Dataverse, CreateBotEntity(), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), CreateLegacyComponent(LegacySchemaName, BotComponentReusePolicy.None) }, new TestSyncProgress(progress));
-        var labelClient = new Mock<ISyncDataverseClient>();
-        labelClient.As<IComponentTypeLabelOperations>().Setup(operations => operations.GetComponentTypeLabelsAsync(It.IsAny<CancellationToken>())).ThrowsAsync(new DataverseRequestException(HttpStatusCode.Forbidden, "denied"));
+        var (synchronizer, workspace) = await CloneWithLegacyRowAsync(progress);
 
-        var listed = await synchronizer.ListReadOnlyComponentsAsync(workspace, labelClient.Object, CancellationToken.None);
+        var listed = await synchronizer.ListReadOnlyComponentsAsync(workspace, CreateFailingLabelClient(failure == LabelReadFailure.Denied ? new DataverseRequestException(HttpStatusCode.Forbidden, "denied") : new TaskCanceledException("The request timed out.")).Object, CancellationToken.None);
 
         Assert.Equal("Component type 7", Assert.Single(listed).Label);
-        Assert.Contains("Couldn't read the environment's component type names, so read-only components show their type numbers.", progress);
+        Assert.Contains(ReadOnlyComponents.TypeNumbersMessage, progress);
+    }
+
+    [Fact]
+    public async Task ListReadOnlyComponents_WhenTheCallerCancels_StopsWithoutShowingTypeNumbers()
+    {
+        var progress = new List<string>();
+        var (synchronizer, workspace) = await CloneWithLegacyRowAsync(progress);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => synchronizer.ListReadOnlyComponentsAsync(workspace, CreateFailingLabelClient(new OperationCanceledException(cancellation.Token)).Object, cancellation.Token));
+
+        Assert.DoesNotContain(ReadOnlyComponents.TypeNumbersMessage, progress);
     }
 
     [Fact]
@@ -465,8 +550,33 @@ public class LegacyOrUnknownComponentSyncTests
     private static Task<(WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace)> CloneWithUnreadableComponentAsync(BotComponentBase unreadable, bool isCliAgent, Mock<ISyncDataverseClient> dataverse)
         => CloneAsync(
             dataverse,
-            new BotEntity.Builder { SchemaName = new BotEntitySchemaName(AgentSchemaName), Template = isCliAgent ? "cliagent-1.0.0" : null }.Build(),
+            CreateAgentEntity(isCliAgent),
             new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), unreadable });
+
+    private static async Task<(WorkspaceSynchronizer Synchronizer, DirectoryPath Workspace)> CloneWithLegacyRowAsync(List<string> progress)
+    {
+        var (synchronizer, _, _, workspace) = await CloneAsync(CreateDataverse().Dataverse, CreateBotEntity(), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), CreateLegacyComponent(LegacySchemaName, BotComponentReusePolicy.None) }, new TestSyncProgress(progress));
+        return (synchronizer, workspace);
+    }
+
+    private static BotEntity CreateAgentEntity(bool isCliAgent) => new BotEntity.Builder { SchemaName = new BotEntitySchemaName(AgentSchemaName), Template = isCliAgent ? "cliagent-1.0.0" : null }.Build();
+
+    private static async Task PushAnEditWhoseSaveResponseAddsAsync(WorkspaceSynchronizer synchronizer, InMemoryFileAccessor fileAccessor, Mock<IIslandControlPlaneService> island, DirectoryPath workspace, Mock<ISyncDataverseClient> dataverse, BotComponentBase addedInTheCloud)
+    {
+        ReplaceText(fileAccessor, FindTopicPath(fileAccessor), "Topic.unused", "Topic.edited");
+        CaptureSaves(island, save => CreateChangeSet("token-2", ConfirmComponentChanges(save).Append(new BotComponentInsert(addedInTheCloud))));
+        await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
+    }
+
+    private static async Task AssertAPushAfterAnUpdateDeletesNothingAsync(WorkspaceSynchronizer synchronizer, InMemoryFileAccessor fileAccessor, Mock<IIslandControlPlaneService> island, DirectoryPath workspace, Mock<ISyncDataverseClient> dataverse, BotComponentBase becameReadable)
+    {
+        MakeReadableInTheCache(fileAccessor, becameReadable);
+        var saves = CaptureSaves(island);
+
+        await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
+
+        Assert.DoesNotContain(saves.SelectMany(save => save.BotComponentChanges), change => change is BotComponentDelete);
+    }
 
     private static BotComponentBase CreateUnreadableComponent(UnreadableComponent kind, BotComponentReusePolicy reusePolicy, bool inserted = false)
         => kind == UnreadableComponent.LegacyRow
@@ -488,6 +598,13 @@ public class LegacyOrUnknownComponentSyncTests
     {
         var labelClient = new Mock<ISyncDataverseClient>();
         labelClient.As<IComponentTypeLabelOperations>().Setup(operations => operations.GetComponentTypeLabelsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<long, string> { [7] = "Language generation", [15] = "Custom GPT", [21] = "Agent skill" });
+        return labelClient;
+    }
+
+    private static Mock<ISyncDataverseClient> CreateFailingLabelClient(Exception failure)
+    {
+        var labelClient = new Mock<ISyncDataverseClient>();
+        labelClient.As<IComponentTypeLabelOperations>().Setup(operations => operations.GetComponentTypeLabelsAsync(It.IsAny<CancellationToken>())).ThrowsAsync(failure);
         return labelClient;
     }
 

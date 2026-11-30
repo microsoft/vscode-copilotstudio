@@ -22,7 +22,7 @@ internal sealed class ReadOnlyComponentRecord
 
     internal static void Write(IFileAccessor fileAccessor, DefinitionBase cloudCache)
     {
-        var readOnlyComponents = cloudCache.Components.Where(component => !CacheOnlyComponents.HasFileProjection(component) && component.Id.HasValue).GroupBy(component => component.Id.Value.ToString(), StringComparer.OrdinalIgnoreCase).ToDictionary(group => group.Key, group => group.First().SchemaNameString ?? string.Empty, StringComparer.OrdinalIgnoreCase);
+        var readOnlyComponents = GetReadOnlyComponents(cloudCache);
         if (readOnlyComponents.Count > 0)
         {
             SyncStateMap.WriteAtomically(fileAccessor, RecordPath, readOnlyComponents);
@@ -32,4 +32,27 @@ internal sealed class ReadOnlyComponentRecord
             fileAccessor.Delete(RecordPath);
         }
     }
+
+    internal static void Merge(IFileAccessor fileAccessor, DefinitionBase cloudCache)
+    {
+        if (!SyncStateMap.TryRead(fileAccessor, RecordPath, out var recordedComponents))
+        {
+            return;
+        }
+
+        var unrecordedComponents = GetReadOnlyComponents(cloudCache).Where(component => !recordedComponents.ContainsKey(component.Key)).ToList();
+        if (unrecordedComponents.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var component in unrecordedComponents)
+        {
+            recordedComponents.Add(component.Key, component.Value);
+        }
+
+        SyncStateMap.WriteAtomically(fileAccessor, RecordPath, recordedComponents);
+    }
+
+    private static Dictionary<string, string> GetReadOnlyComponents(DefinitionBase cloudCache) => cloudCache.Components.Where(component => !CacheOnlyComponents.HasFileProjection(component) && component.Id.HasValue).GroupBy(component => component.Id.Value.ToString(), StringComparer.OrdinalIgnoreCase).ToDictionary(group => group.Key, group => group.First().SchemaNameString ?? string.Empty, StringComparer.OrdinalIgnoreCase);
 }

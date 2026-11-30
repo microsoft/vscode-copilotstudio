@@ -22,7 +22,7 @@ public class PushConcurrencyRetryTests
     private const string NotesPath = "knowledge/files/Notes.txt";
 
     // ! The concurrency fixture does not need an inner exception.
-    private static DataversePreconditionFailedException MakeConcurrencyException() =>
+    internal static DataversePreconditionFailedException MakeConcurrencyException() =>
         new DataversePreconditionFailedException(
             "0x80060882",
             "ConcurrencyVersionMismatch",
