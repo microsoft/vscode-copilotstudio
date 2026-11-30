@@ -1,7 +1,7 @@
 import * as assert from 'node:assert';
 import { afterEach, beforeEach, describe, test } from 'node:test';
 import * as vscode from 'vscode';
-import { createOpenInCopilotStudioActions, createReadOnlyDiagnostic, OPEN_IN_COPILOT_STUDIO_ACTION, READ_ONLY_COMPONENT_SCHEME, reconcileReadOnlyListings, ReadOnlyComponentFileSystem, ReadOnlyComponentTreeDataProvider, ReadOnlyFolderDecorationProvider, ReadOnlyTreeNode, ReadOnlyWorkspaceSource, refreshReadOnlyComponents, toReadOnlyComponentUri, watchReadOnlyDocuments } from '../../readOnlyComponents/readOnlyComponents';
+import { createOpenInCopilotStudioActions, createReadOnlyDiagnostic, OPEN_IN_COPILOT_STUDIO_ACTION, READ_ONLY_COMPONENT_SCHEME, READ_ONLY_SOURCES_GLOB, reconcileReadOnlyListings, ReadOnlyComponentFileSystem, ReadOnlyComponentTreeDataProvider, ReadOnlyFolderDecorationProvider, ReadOnlyTreeNode, ReadOnlyWorkspaceSource, refreshReadOnlyComponents, toReadOnlyComponentUri, watchReadOnlyDocuments } from '../../readOnlyComponents/readOnlyComponents';
 import { registerReadOnlyFileSystem } from '../../sync/readOnlyFileSystem';
 import { CopilotStudioWorkspace } from '../../sync/localWorkspaces';
 import { CoreServicesClusterCategory, LspMethods } from '../../constants';
@@ -223,6 +223,12 @@ describe('read-only components', () => {
 		await reconcileReadOnlyListings(createContext(), [newWorkspace]);
 
 		assert.strictEqual(requests.length, 2);
+	});
+
+	test("a change to an agent's cloud cache or read-only record refreshes its list, and no other state file does", () => {
+		const isWatched = (fileName: string): boolean => vscode.languages.match({ pattern: READ_ONLY_SOURCES_GLOB }, { uri: vscode.Uri.file(`/agents/contoso/.mcs/${fileName}`), languageId: 'json' } as vscode.TextDocument) > 0;
+
+		assert.deepStrictEqual(['botdefinition.json', '.readonly-components.json', 'conn.json', 'changetoken.txt'].map(isWatched), [true, true, false, false]);
 	});
 
 	test('refreshes of one folder run one at a time, and the listing asked for last wins', heldListingTimeout, async () => {

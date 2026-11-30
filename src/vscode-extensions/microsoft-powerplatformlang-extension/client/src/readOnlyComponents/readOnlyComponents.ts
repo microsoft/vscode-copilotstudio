@@ -11,8 +11,8 @@ import { toFolderUri } from '../utils/genericUtils';
 
 export const READ_ONLY_COMPONENT_SCHEME = 'mcs-readonly';
 export const OPEN_IN_COPILOT_STUDIO_ACTION = 'Open in Copilot Studio';
+export const READ_ONLY_SOURCES_GLOB = '**/.mcs/{.readonly-components.json,botdefinition.json}';
 
-const READ_ONLY_RECORD_GLOB = '**/.mcs/.readonly-components.json';
 const SEEN_COMPONENTS_KEY_PREFIX = 'readOnlyComponents.seen:';
 
 export interface ReadOnlyGroupNode {
@@ -231,9 +231,9 @@ export function initializeReadOnlyComponents(context: vscode.ExtensionContext): 
   };
   vscode.workspace.textDocuments.forEach(showDiagnostic);
 
-  const recordWatcher = vscode.workspace.createFileSystemWatcher(READ_ONLY_RECORD_GLOB);
-  const refreshRecordWorkspace = (recordUri: vscode.Uri): void => {
-    const workspace = getWorkspaceByUri(recordUri);
+  const sourcesWatcher = vscode.workspace.createFileSystemWatcher(READ_ONLY_SOURCES_GLOB);
+  const refreshSourceWorkspace = (sourceUri: vscode.Uri): void => {
+    const workspace = getWorkspaceByUri(sourceUri);
     if (workspace) {
       void refreshReadOnlyComponents(context, workspace);
     }
@@ -249,10 +249,10 @@ export function initializeReadOnlyComponents(context: vscode.ExtensionContext): 
     vscode.workspace.onDidOpenTextDocument(showDiagnostic),
     vscode.workspace.onDidCloseTextDocument(document => diagnostics.delete(document.uri)),
     vscode.languages.registerCodeActionsProvider({ scheme: READ_ONLY_COMPONENT_SCHEME }, { provideCodeActions: document => createOpenInCopilotStudioActions(findWorkspaceForUri(readComponentQuery(document.uri).workspaceUri), diagnostics.get(document.uri) ?? []) }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
-    recordWatcher,
-    recordWatcher.onDidCreate(refreshRecordWorkspace),
-    recordWatcher.onDidChange(refreshRecordWorkspace),
-    recordWatcher.onDidDelete(refreshRecordWorkspace),
+    sourcesWatcher,
+    sourcesWatcher.onDidCreate(refreshSourceWorkspace),
+    sourcesWatcher.onDidChange(refreshSourceWorkspace),
+    sourcesWatcher.onDidDelete(refreshSourceWorkspace),
     addWorkspaceChangeSubscription(workspaces => void reconcileReadOnlyListings(context, workspaces)));
 
   void reconcileReadOnlyListings(context, getAllWorkspaces());

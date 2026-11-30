@@ -82,12 +82,14 @@
                 return [];
             }
 
-            TryGetDocumentRoot(document, out var currentFileRootElement);
-
             IEnumerable<Diagnostic> diagnostics;
-            if (currentFileRootElement == null)
+            if (IsReadOnlyDocument(document))
             {
-                if (document.FileModel is SourceFileElement || IsReadOnlyDocument(document))
+                diagnostics = [];
+            }
+            else if (!TryGetDocumentRoot(document, out var currentFileRootElement))
+            {
+                if (document.FileModel is SourceFileElement)
                 {
                     // ideally, this should be rooted in the definition base.
                     diagnostics = [];

@@ -875,10 +875,18 @@ inputType:
             Assert.Equal(!isReadOnly, analyzer.TryGetUncompiledDocumentFailure(document, out _));
         }
 
-        [Fact]
-        public void GetDiagnostics_ReadOnlyFile_ReportsOnlyTheReadOnlyWarning()
+        public enum ReadOnlyFileKind
         {
-            var (_, document, analyzer) = CompileWithUnknownKindFile("dialogs/" + FutureSchemaName + ".mcs.yml", FutureSchemaName);
+            UnknownKind,
+            TypedWithAnUnknownElement,
+        }
+
+        [Theory]
+        [InlineData(ReadOnlyFileKind.UnknownKind)]
+        [InlineData(ReadOnlyFileKind.TypedWithAnUnknownElement)]
+        public void GetDiagnostics_ReadOnlyFile_ReportsOnlyTheReadOnlyWarning(ReadOnlyFileKind fileKind)
+        {
+            var (_, document, analyzer) = fileKind == ReadOnlyFileKind.UnknownKind ? CompileWithUnknownKindFile("dialogs/" + FutureSchemaName + ".mcs.yml", FutureSchemaName) : CompileTypedFileWithUnreadableCloudCopy(GreetingTopicText + FutureActionText);
 
             var diagnostic = Assert.Single(analyzer.GetDiagnostics(document, default));
 
@@ -889,14 +897,9 @@ inputType:
         [Fact]
         public void Compile_TypedFileWhoseCloudCopyIsUnreadable_GetsTheReadOnlyWarning()
         {
-            var (compilation, documents) = CompileWorkspace(
-                AgentWorkspaceRoot,
-                (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateLegacyComponent(Guid.NewGuid(), GreetingSchemaName))),
-                ("settings.mcs.yml", AgentSettingsText),
-                ("agent.mcs.yml", AgentFileText),
-                ("topics/Greeting.mcs.yml", GreetingTopicText));
+            var (compilation, document, _) = CompileTypedFileWithUnreadableCloudCopy(GreetingTopicText);
 
-            Assert.Single(compilation.Errors[documents[new FilePath(AgentWorkspaceRoot + "topics/Greeting.mcs.yml")]].OfType<ReadOnlyComponentException>());
+            Assert.Single(compilation.Errors[document].OfType<ReadOnlyComponentException>());
             Assert.Contains(compilation.Model.Components, component => component is DialogComponent && component.SchemaNameString == GreetingSchemaName);
         }
 
@@ -982,6 +985,17 @@ inputType:
                 ("topics/Greeting.mcs.yml", GreetingTopicText),
                 (relativePath, FutureFileText));
             return (compilation, documents[new FilePath(AgentWorkspaceRoot + relativePath)].As<McsLspDocument>(), new McsCompilationAnalyzer(documents, compilation.Model, compilation.Errors));
+        }
+
+        private static (Compilation<DefinitionBase> Compilation, McsLspDocument Document, McsCompilationAnalyzer Analyzer) CompileTypedFileWithUnreadableCloudCopy(string topicText)
+        {
+            var (compilation, documents) = CompileWorkspace(
+                AgentWorkspaceRoot,
+                (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateLegacyComponent(Guid.NewGuid(), GreetingSchemaName))),
+                ("settings.mcs.yml", AgentSettingsText),
+                ("agent.mcs.yml", AgentFileText),
+                ("topics/Greeting.mcs.yml", topicText));
+            return (compilation, documents[new FilePath(AgentWorkspaceRoot + "topics/Greeting.mcs.yml")].As<McsLspDocument>(), new McsCompilationAnalyzer(documents, compilation.Model, compilation.Errors));
         }
 
         private static (Compilation<DefinitionBase> Compilation, IReadOnlyDictionary<FilePath, LspDocument> Documents) CompileWorkspace(string workspaceRoot, params (string RelativePath, string Text)[] files)

@@ -35,7 +35,12 @@ internal static class CacheOnlyComponents
 
     private static IEnumerable<string?> GetCandidateSchemaNames(BotElement fileModel, AgentFilePath relativePath, DefinitionBase cloudCache, IComponentPathResolver pathResolver, string? botName, AuthoringShape shape)
     {
-        yield return McsFileParserCore.ReadMcsMetadata(fileModel).SchemaName;
+        if (McsFileParserCore.ReadMcsMetadata(fileModel).SchemaName is { Length: > 0 } authoredSchemaName)
+        {
+            yield return authoredSchemaName;
+            yield break;
+        }
+
         yield return McsFileParserCore.DeriveSchemaName(LspProjectorService.Instance, fileModel, relativePath, new ProjectionContext(botName), shape);
 
         foreach (var component in cloudCache.Components.Where(component => IsReadableRow(component) && component.RootElement is IUnknownBotElement && IsProjectedAt(component, cloudCache, pathResolver, relativePath)))

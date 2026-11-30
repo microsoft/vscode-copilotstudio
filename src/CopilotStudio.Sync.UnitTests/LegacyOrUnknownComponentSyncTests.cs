@@ -31,6 +31,7 @@ public class LegacyOrUnknownComponentSyncTests
     private const string TopicWithFutureActionText = ReadableTopicText + "    - kind: FutureAction\n      id: futureAction\n      " + FutureActionSetting + "\n";
     private const string FutureTopicSchemaName = AgentSchemaName + ".topic.WithFutureAction";
     private const string ConnectedAgentToolSchemaName = AgentSchemaName + ".tool.connected-agent.Helper";
+    private const string RealToolSchemaName = AgentSchemaName + ".tool.connected-agent.Real";
     private const string ConnectedAgentToolText = "kind: ConnectedAgentTool\nhistoryType:\n  kind: ConversationHistory\nbotSchemaName: cr123_helper\n";
     private const string UnreadableRecordText = "{\"truncated";
 
@@ -347,6 +348,23 @@ public class LegacyOrUnknownComponentSyncTests
         Assert.Contains(toolPath, filesBeforeTheDelete.Keys);
         Assert.Equal(filesBeforeTheDelete.Where(file => file.Key != toolPath).ToDictionary(file => file.Key, file => file.Value), GetWorkspaceFiles(fileAccessor));
         Assert.Empty(saves.SelectMany(save => save.BotComponentChanges));
+    }
+
+    [Fact]
+    public async Task FileThatNamesItsOwnSchema_IsNeverTakenForTheUnreadableComponentItsFileNameSuggests()
+    {
+        var unreadable = CreateDialogComponent(FutureToolSchemaName, FutureFileText);
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateAgentEntity(isCliAgent: true), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), unreadable });
+        var path = new AgentFilePath("capabilities/tools/FutureThing.mcs.yml");
+        WriteText(fileAccessor, path, "mcs.metadata:\n  schemaName: " + RealToolSchemaName + "\n" + ConnectedAgentToolText);
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentDelete(unreadable.Id, unreadable.Version) }));
+        var saves = CaptureSaves(island);
+
+        await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
+
+        Assert.True(fileAccessor.Exists(path));
+        Assert.Equal(RealToolSchemaName, Assert.IsType<BotComponentInsert>(Assert.Single(Assert.Single(saves).BotComponentChanges)).Component?.SchemaNameString);
     }
 
     [Theory]
