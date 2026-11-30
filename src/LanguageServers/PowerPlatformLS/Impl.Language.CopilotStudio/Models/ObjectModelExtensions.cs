@@ -9,6 +9,8 @@
 
     internal static class ObjectModelExtensions
     {
+        internal const string UnchangedCloudElementMessage = "This element uses a feature this version doesn't support yet. It's unchanged from Copilot Studio, so it's kept as is.";
+
         /// <summary>
         /// Given an element parsed from a file, find the matching element in the list of descendant of a BotDefinition.
         /// </summary>
@@ -25,7 +27,7 @@
             throw new InvalidOperationException($"No descendant found for {syntaxUri}.");
         }
 
-        internal static IEnumerable<Contracts.Lsp.Models.Diagnostic> ToLspDiagnostics(this BotElementDiagnostic diagnostic, BotElement parent, MarkResolver markResolver, Uri? agentRootUri = null)
+        internal static IEnumerable<Contracts.Lsp.Models.Diagnostic> ToLspDiagnostics(this BotElementDiagnostic diagnostic, BotElement parent, MarkResolver markResolver, Uri? agentRootUri = null, bool isUnchangedCloudElement = false)
         {
             var kindNumber = (int)diagnostic.Kind;
 
@@ -40,6 +42,11 @@
             {
                 sev = DiagnosticSeverity.Warning;
                 diagnosticMessage = notDownloadedMessage;
+            }
+            else if (isUnchangedCloudElement && diagnostic is UnknownElementError)
+            {
+                sev = DiagnosticSeverity.Warning;
+                diagnosticMessage = UnchangedCloudElementMessage;
             }
 
             IEnumerable<Range> highlightRanges = diagnostic.GetTargetRanges(parent, markResolver);

@@ -28,7 +28,7 @@ namespace Microsoft.CopilotStudio.Sync;
 /// <see cref="IFileAccessor"/>.
 /// Handles components, change tokens, etc. 
 /// </summary>
-internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManagementService, IWorkflowActivationService, IWorkspaceRetargetService, IEnvironmentVariableDependencyValidator, IAuthoredWorkspaceReader
+internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManagementService, IWorkflowActivationService, IWorkspaceRetargetService, IEnvironmentVariableDependencyValidator, IAuthoredWorkspaceReader, IReadOnlyComponentReader
 {
     // We write internal state to our own hidden folder.
     // We can version this later by appending a version number subdir.
@@ -392,7 +392,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
 
         await DownloadAndRecordKnowledgeFilesAsync(fileAccessor, dataverseClient, newSnapshot, SelectNamedKnowledgeFiles(downloadAllKnowledgeFiles ? newSnapshot.Components : GetUpsertedComponents(remoteChangeset.BotComponentChanges)), skipMissingAttachments: true, cancellationToken).ConfigureAwait(false);
 
-        var updatedDefinition = await UpdateWorkspaceDirectoryAsync(fileAccessor, workspaceFolder, updatedChangeSet, previousDefinition, deletedComponents, dataverseClient, cancellationToken: cancellationToken, pathGroundingDefinition: GroundPreservedComponents(newSnapshot, mergeConflicts), overrideConnectionReferences: connectionReferencesNeedOverride || deletedComponents.Length > 0, previousCloudSnapshot: originalSnapshot).ConfigureAwait(false);
+        var updatedDefinition = await UpdateWorkspaceDirectoryAsync(fileAccessor, workspaceFolder, updatedChangeSet, previousDefinition, deletedComponents, dataverseClient, cancellationToken: cancellationToken, pathGroundingDefinition: GroundPreservedComponents(newSnapshot, mergeConflicts), overrideConnectionReferences: connectionReferencesNeedOverride || deletedComponents.Length > 0, previousCloudSnapshot: originalSnapshot, restorableReadOnlyComponents: ReadReadOnlyComponentRecord(fileAccessor)).ConfigureAwait(false);
 
         var reportedConflicts = conflicts != null ? new List<WorkspaceDiagnostic>() : null;
         reportedConflicts?.AddRange(keptKnowledgeFiles.Select(kept => new WorkspaceDiagnostic(kept.FilePath.ToString(), KeptKnowledgeFileMessage, 0, 0, WorkspaceDiagnosticKind.DeletedInEnvironment)));
@@ -416,6 +416,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         }
 
         WriteCloudCache(fileAccessor, newSnapshot);
+        RecordReadOnlyComponents(fileAccessor, newSnapshot);
         await WriteChangeTokenAsync(fileAccessor, remoteChangeset, cancellationToken).ConfigureAwait(false);
 
         var connectorResolvedDefinition = await ResolveConnectionReferenceConnectorIdsAsync(updatedDefinition, dataverseClient, cancellationToken).ConfigureAwait(false);
@@ -1392,6 +1393,53 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
     {
         var fileAccessor = this.OpenWorkspace(workspaceFolder);
         return Task.FromResult(ReadCloudCacheSnapshot(fileAccessor, allowMissing: true) is { } snapshot ? ListKnowledgeFiles(fileAccessor, snapshot, cancellationToken) : ImmutableArray<KnowledgeFileInfo>.Empty);
+    }
+
+    public async Task<ImmutableArray<ReadOnlyComponentInfo>> ListReadOnlyComponentsAsync(DirectoryPath workspaceFolder, ISyncDataverseClient? dataverseClient, CancellationToken cancellationToken)
+    {
+        if (ReadCloudCacheSnapshot(this.OpenWorkspace(workspaceFolder), allowMissing: true) is not { } cloudCache)
+        {
+            return ImmutableArray<ReadOnlyComponentInfo>.Empty;
+        }
+
+        var components = ReadOnlyComponents.GetListed(cloudCache).ToList();
+        var componentTypeLabels = ReadOnlyComponents.NeedsComponentTypeLabels(components) && dataverseClient is IComponentTypeLabelOperations labelOperations ? await GetComponentTypeLabelsAsync(labelOperations, cancellationToken).ConfigureAwait(false) : ImmutableDictionary<long, string>.Empty;
+        return components.Select(component => ReadOnlyComponents.Describe(component, componentTypeLabels)).ToImmutableArray();
+    }
+
+    public string? GetCloudComponentContent(DirectoryPath workspaceFolder, string componentId) => Guid.TryParse(componentId, out var id) && ReadCloudCacheSnapshot(this.OpenWorkspace(workspaceFolder), allowMissing: true) is { } cloudCache && cloudCache.TryGetBotComponentById(new BotComponentId(id), out var component) ? ReadOnlyComponents.SerializeContent(component) : null;
+
+    private async Task<IReadOnlyDictionary<long, string>> GetComponentTypeLabelsAsync(IComponentTypeLabelOperations labelOperations, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await labelOperations.GetComponentTypeLabelsAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is DataverseRequestException or HttpRequestException)
+        {
+            _syncProgress.Report("Couldn't read the environment's component type names, so read-only components show their type numbers.");
+            return ImmutableDictionary<long, string>.Empty;
+        }
+    }
+
+    private void RecordReadOnlyComponents(IFileAccessor fileAccessor, DefinitionBase cloudCache)
+    {
+        ReadOnlyComponentRecord.Write(fileAccessor, cloudCache);
+        if (ReadOnlyComponents.DescribeSummary(cloudCache) is { } summary)
+        {
+            _syncProgress.Report(summary);
+        }
+    }
+
+    private ReadOnlyComponentRecord ReadReadOnlyComponentRecord(IFileAccessor fileAccessor)
+    {
+        var record = ReadOnlyComponentRecord.Read(fileAccessor);
+        if (record.IsUnreadable)
+        {
+            _syncProgress.Report(ReadOnlyComponentRecord.UnreadableMessage);
+        }
+
+        return record;
     }
 
     private ImmutableArray<KnowledgeFileInfo> ListKnowledgeFiles(IFileAccessor fileAccessor, DefinitionBase definition, CancellationToken cancellationToken)
@@ -4549,6 +4597,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         if (updateWorkspaceDirectory)
         {
             await UpdateWorkspaceDirectoryAsync(fileAccessor, workspaceFolder, changeset, definition, deletedComponents: [], dataverseClient, cancellationToken: cancellationToken).ConfigureAwait(false);
+            RecordReadOnlyComponents(fileAccessor, definition);
         }
 
         WriteReferenceBaseline(fileAccessor, workspaceFolder, definition);
@@ -4795,7 +4844,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
     // Write the files in the change set to the user's yaml files.
     // PvaComponentChangeSet only has deleted Ids,
     // so we must pass those components separately. 
-    private async Task<DefinitionBase> UpdateWorkspaceDirectoryAsync(IFileAccessor fileAccessor, DirectoryPath workspaceFolder, PvaComponentChangeSet changeset, DefinitionBase definition, IReadOnlyList<BotComponentBase> deletedComponents, ISyncDataverseClient dataverseClient, CancellationToken cancellationToken, DefinitionBase? pathGroundingDefinition = null, bool overrideConnectionReferences = false, DefinitionBase? previousCloudSnapshot = null)
+    private async Task<DefinitionBase> UpdateWorkspaceDirectoryAsync(IFileAccessor fileAccessor, DirectoryPath workspaceFolder, PvaComponentChangeSet changeset, DefinitionBase definition, IReadOnlyList<BotComponentBase> deletedComponents, ISyncDataverseClient dataverseClient, CancellationToken cancellationToken, DefinitionBase? pathGroundingDefinition = null, bool overrideConnectionReferences = false, DefinitionBase? previousCloudSnapshot = null, ReadOnlyComponentRecord? restorableReadOnlyComponents = null)
     {
         var thisSchema = string.Empty;
 
@@ -4860,24 +4909,11 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         await WriteReferencesAsync(fileAccessor, workspaceFolder, definition, changeset.ComponentCollectionChanges, thisSchema).ConfigureAwait(false);
 
         Func<BotComponentBase, AgentFilePath> resolveComponentPath = component => GetStickyComponentPath(component, groundingDefinition, componentFolderOverrides);
-        TranslationsFolderMigration.Migrate(fileAccessor, groundingDefinition, GetSchemaName(groundingDefinition), resolveComponentPath, _syncProgress.Report);
+        TranslationsFolderMigration.Migrate(fileAccessor, groundingDefinition.Components.Where(component => !CacheOnlyComponents.IsCacheOnly(component)), GetSchemaName(groundingDefinition), resolveComponentPath, _syncProgress.Report);
 
         foreach (var change in changeset.BotComponentChanges)
         {
-            if (definition is BotDefinition bot)
-            {
-                if (change is BotComponentUpsert upsert && upsert.Component is BotComponentBase component)
-                {
-                    if (component.ParentBotComponentCollectionId.HasValue)
-                    {
-                        // The component is copied from a component collection.
-                        // Don't write it out, instead refer to the source of truth from the component collection.
-                        continue;
-                    }
-                }
-            }
-
-            if (IsReusableOrNonCustomizableComponent(change))
+            if (change is BotComponentUpsert { Component: { } component } && !IsWrittenToWorkspace(component, definition))
             {
                 continue;
             }
@@ -4886,6 +4922,11 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         }
 
         SkillLayoutMigration.Migrate(fileAccessor, groundingDefinition, resolveComponentPath, writer.Write);
+
+        foreach (var restored in groundingDefinition.Components.Where(component => restorableReadOnlyComponents?.Protects(component) == true && IsWrittenToWorkspace(component, definition) && !fileAccessor.Exists(resolveComponentPath(component))))
+        {
+            writer.Write(restored);
+        }
 
         if (deletedComponents.Count != 0)
         {
@@ -4904,7 +4945,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         var deletedChildAgentSchemas = new List<string>();
         var deletedSkillFolders = new List<string>();
         HashSet<AgentFilePath>? survivingKnowledgeFilePaths = null;
-        foreach (var deleted in deletedComponents)
+        foreach (var deleted in deletedComponents.Where(CacheOnlyComponents.HasFileProjection))
         {
             // Shape-aware single source of truth (D20/D30): the delete target is
             // the same .mcs.yml path the writer/reader use, so a server-deleted
@@ -4977,36 +5018,6 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         WriteReferenceBaseline(fileAccessor, workspaceFolder, groundingDefinition);
 
         return updatedDefinition;
-    }
-
-    private static bool IsReusableOrNonCustomizableComponent(BotComponentChange change)
-    {
-        if (change is BotComponentUpsert upsert && upsert.Component is BotComponentBase component
-            && IsReusableOrNonCustomizableComponent(component))
-        {
-            // do not write shared component content -- it is not appropriate to emit this to the workspace as it is
-            // brought in from an external managed solution.
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool IsReusableOrNonCustomizableComponent(BotComponentBase component)
-    {
-        var isReusable = component.ShareContext?.ReusePolicy is BotComponentReusePolicyWrapper reusePolicy
-            && !reusePolicy.IsUnknown() && reusePolicy.Value is BotComponentReusePolicy.Private or BotComponentReusePolicy.Public;
-        if (isReusable)
-        {
-            return true;
-        }
-
-        if (component.ManagedProperties is ManagedProperties mp && mp.IsManaged && !mp.IsCustomizable)
-        {
-            return true;
-        }
-
-        return false;
     }
 
     private async Task WriteEnvironmentVariablesAsync(IFileAccessor fileAccessor, DefinitionBase? previousCloudSnapshot, DefinitionBase updatedDefinition, DefinitionBase cloudDefinition, PvaComponentChangeSet changeset, string rootSchemaName, ISyncDataverseClient dataverseClient, CancellationToken cancellationToken)
@@ -5092,7 +5103,9 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         }
     }
 
-    private static IEnumerable<BotComponentBase> GetAuthoredComponents(DefinitionBase definition) => definition.Components.Where(component => !IsReusableOrNonCustomizableComponent(component)).GroupBy(component => component.SchemaNameString, StringComparer.Ordinal).Select(group => group.Last());
+    private static IEnumerable<BotComponentBase> GetAuthoredComponents(DefinitionBase definition) => definition.Components.Where(component => !CacheOnlyComponents.IsCacheOnly(component)).GroupBy(component => component.SchemaNameString, StringComparer.Ordinal).Select(group => group.Last());
+
+    private static bool IsWrittenToWorkspace(BotComponentBase component, DefinitionBase definition) => !CacheOnlyComponents.IsCacheOnly(component) && !(definition is BotDefinition && component.ParentBotComponentCollectionId.HasValue);
 
     private static async Task<HashSet<string>> GetManagedEnvironmentVariableNamesAsync(ISyncDataverseClient dataverseClient, IReadOnlyCollection<string> schemaNames, CancellationToken cancellationToken) => new HashSet<string>(schemaNames.Count > 0 && dataverseClient is IEnvironmentVariableOperations environmentVariableOperations ? (await environmentVariableOperations.GetEnvironmentVariableDefinitionsBySchemaNamesAsync(schemaNames, cancellationToken).ConfigureAwait(false)).Where(definition => definition.IsManaged).Select(definition => definition.SchemaName) : Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
 
@@ -5261,7 +5274,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         {
             using var yamlStream = fileAccessor.OpenRead(OldBotCachePath);
             using var reader = new StreamReader(yamlStream, Encoding.UTF8);
-            return YamlSerializer.Deserialize<DefinitionBase>(reader);
+            return UnreadableCloudCacheException.ThrowIfUnreadable(YamlSerializer.Deserialize<DefinitionBase>(reader));
         }
 
         if (allowMissing)
@@ -5282,7 +5295,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         using var stream = fileAccessor.OpenRead(BotCachePath);
         using (YamlSerializationContext.UseYamlPassThroughSerializationContext())
         {
-            return JsonSerializer.Deserialize<DefinitionBase>(stream, ElementSerializer.CreateOptions());
+            return UnreadableCloudCacheException.ThrowIfUnreadable(JsonSerializer.Deserialize<DefinitionBase>(stream, ElementSerializer.CreateOptions()));
         }
     }
 
@@ -6625,8 +6638,14 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         // Inserts, Updates, Deletes.
         foreach (var localComponent in localDefinition.Components)
         {
-            if (IsReusableOrNonCustomizableComponent(localComponent))
+            if (CacheOnlyComponents.IsCacheOnly(localComponent))
             {
+                continue;
+            }
+
+            if (!isRemoteChange && CacheOnlyComponents.HasUnreadableCloudCopy(localComponent, cloudSnapshot))
+            {
+                _syncProgress.Report(CacheOnlyComponents.DescribeReadOnlyFile(GetChangeUri(fileAccessor, localComponent, localDefinition, componentFolderOverrides)));
                 continue;
             }
 
@@ -6783,7 +6802,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         var pendingDeletes = new List<BotComponentBase>();
         foreach (var cloudComponent in cloudSnapshot.Components)
         {
-            if (!IsReusableOrNonCustomizableComponent(cloudComponent) && !localDefinition.TryGetComponentBySchemaName(cloudComponent.SchemaNameString, out var _))
+            if (!CacheOnlyComponents.IsCacheOnly(cloudComponent) && !localDefinition.TryGetComponentBySchemaName(cloudComponent.SchemaNameString, out var _))
             {
                 if (cloudComponent is FileAttachmentComponent && (isRemoteChange || localDefinition is not BotDefinition || (GetParentSkillSchema(cloudComponent, cloudSnapshot) != null && fileAccessor.Exists(ResolveOnDiskComponentPath(fileAccessor, GetStickyComponentPath(cloudComponent, cloudSnapshot, componentFolderOverrides), cloudComponent, cloudSnapshot)))))
                 {
@@ -8375,7 +8394,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
 
     private void ThrowIfDeletedChildAgentsKeepComponents(IFileAccessor fileAccessor, DefinitionBase authoredDefinition, DefinitionBase cloudSnapshot)
     {
-        var deletedChildAgents = cloudSnapshot.Components.Where(childAgent => childAgent.RootElement is AgentDialog && childAgent.Id.HasValue && !IsReusableOrNonCustomizableComponent(childAgent) && !authoredDefinition.TryGetBotComponentById(childAgent.Id, out _) && authoredDefinition.Components.Any(component => component.ParentBotComponentId == childAgent.Id)).ToList();
+        var deletedChildAgents = cloudSnapshot.Components.Where(childAgent => childAgent.RootElement is AgentDialog && childAgent.Id.HasValue && !CacheOnlyComponents.IsCacheOnly(childAgent) && !authoredDefinition.TryGetBotComponentById(childAgent.Id, out _) && authoredDefinition.Components.Any(component => component.ParentBotComponentId == childAgent.Id)).ToList();
         if (deletedChildAgents.Count > 0)
         {
             var folderOverrides = BuildComponentFolderOverrides(fileAccessor, cloudSnapshot);
@@ -8482,6 +8501,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         var droppedSchemaNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var readComponentPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var readFolderOverrides = BuildComponentFolderOverrides(fileAccessor, definition);
+        ReadOnlyComponentRecord? readOnlyComponentRecord = null;
 
         foreach (var component in definition.Components)
         {
@@ -8489,7 +8509,12 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
 
             existingSchemaNames.Add(component.SchemaNameString);
 
-            if (IsReusableOrNonCustomizableComponent(component))
+            if (!CacheOnlyComponents.HasFileProjection(component))
+            {
+                continue;
+            }
+
+            if (CacheOnlyComponents.IsCacheOnly(component))
             {
                 readComponentPaths.Add(_pathResolver.GetComponentPath(component, definition));
                 continue;
@@ -8517,6 +8542,12 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
 
             if (!fileAccessor.Exists(filePath))
             {
+                if ((readOnlyComponentRecord ??= ReadReadOnlyComponentRecord(fileAccessor)).Protects(component))
+                {
+                    updatedComponents.Add(component);
+                    continue;
+                }
+
                 if (isCliAgent && !cliNewLayoutAdopted)
                 {
                     // Old/transition CLI layout: pre-Q code wrote component bodies
@@ -8630,7 +8661,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
                         continue;
                     }
 
-                    if (element == null)
+                    if (element == null || ReportIfReadOnlyFile(element, localFile, definition, projectionContext.BotName, AuthoringShape.Classic))
                     {
                         continue;
                     }
@@ -8947,9 +8978,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
     /// </summary>
     private void ScanForNewCliFiles(IFileAccessor fileAccessor, DefinitionBase definition, List<BotComponentBase> updatedComponents, HashSet<string> existingSchemaNames, HashSet<string> droppedSchemaNames, List<WorkspaceDiagnostic> readDiagnostics, SyncDiagnosticsCollector? diagnostics, CancellationToken cancellationToken)
     {
-        var knownPaths = definition.Components
-            .Select(c => ResolveOnDiskComponentPath(fileAccessor, new AgentFilePath(_pathResolver.GetComponentPath(c, definition)), c, definition).ToString())
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var knownPaths = definition.Components.Where(CacheOnlyComponents.HasFileProjection).Select(component => ResolveOnDiskComponentPath(fileAccessor, new AgentFilePath(_pathResolver.GetComponentPath(component, definition)), component, definition).ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var projectionContext = new ProjectionContext(GetSchemaName(definition));
         var newComponentFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -8982,7 +9011,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
                     continue;
                 }
 
-                if (element == null)
+                if (element == null || ReportIfReadOnlyFile(element, file, definition, projectionContext.BotName, AuthoringShape.CliCopilot))
                 {
                     continue;
                 }
@@ -8994,6 +9023,17 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
                 }
             }
         }
+    }
+
+    private bool ReportIfReadOnlyFile(BotElement element, AgentFilePath file, DefinitionBase definition, string? botName, AuthoringShape shape)
+    {
+        if (!CacheOnlyComponents.HasUnreadableCloudCopy(element, file, definition, _pathResolver, botName, shape))
+        {
+            return false;
+        }
+
+        _syncProgress.Report(CacheOnlyComponents.DescribeReadOnlyFile(file.ToString()));
+        return true;
     }
 
     private static void AddNewComponent(List<BotComponentBase> updatedComponents, HashSet<string> existingSchemaNames, HashSet<string> droppedSchemaNames, Dictionary<string, string> newComponentFiles, List<WorkspaceDiagnostic> readDiagnostics, BotComponentBase component, AgentFilePath file)

@@ -77,15 +77,27 @@ export class DataverseError extends Error {
     }
 }
 
-const send = async (url: string, accessToken: string, method = 'GET'): Promise<string> => {
-    const response = await fetch(url, { method, headers: authorized(accessToken) });
-    const body = await response.text();
+const request = async (url: string, accessToken: string, method: string, row?: Record<string, unknown>): Promise<Response> => {
+    const response = await fetch(url, row === undefined ? { method, headers: authorized(accessToken) } : { method, headers: { ...authorized(accessToken), 'Content-Type': 'application/json' }, body: JSON.stringify(row) });
 
     if (!response.ok) {
-        throw new DataverseError(response.status, `Dataverse ${method} failed: ${response.status} ${body}`);
+        throw new DataverseError(response.status, `Dataverse ${method} failed: ${response.status} ${await response.text()}`);
     }
 
-    return body;
+    return response;
+};
+
+const send = async (url: string, accessToken: string, method = 'GET'): Promise<string> => (await request(url, accessToken, method)).text();
+
+export const createRow = async (dataverseUrl: string, accessToken: string, entitySet: string, row: Record<string, unknown>): Promise<string> => {
+    const entityId = (await request(`${dataverseApi(dataverseUrl)}/${entitySet}`, accessToken, 'POST', row)).headers.get('OData-EntityId') ?? '';
+    const id = /\(([^)]+)\)$/.exec(entityId)?.[1];
+
+    if (!id) {
+        throw new Error(`Dataverse POST to ${entitySet} returned no row id: '${entityId}'`);
+    }
+
+    return id;
 };
 
 export const listRows = async <T>(dataverseUrl: string, accessToken: string, odata: string): Promise<T[]> => {

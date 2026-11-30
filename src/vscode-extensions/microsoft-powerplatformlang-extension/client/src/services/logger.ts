@@ -34,6 +34,8 @@ type TelemetryEventData = {
 export enum PiiRedactionType {
   AccountIdentifier = 'ACCOUNT IDENTIFIER',
   AgentName = 'AGENT NAME',
+  ComponentKind = 'COMPONENT KIND',
+  ComponentSchemaName = 'COMPONENT SCHEMA NAME',
   EmailAddress = 'EMAIL ADDRESS',
   EnvironmentId = 'ENVIRONMENT ID',
   EnvironmentName = 'ENVIRONMENT NAME',

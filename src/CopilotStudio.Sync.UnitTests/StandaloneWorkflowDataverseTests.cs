@@ -642,6 +642,86 @@ public class StandaloneWorkflowDataverseTests
         Assert.Equal(2, handler.Exchanges.Count(exchange => exchange.Url.Contains("EntityDefinitions", StringComparison.Ordinal)));
     }
 
+    [Fact]
+    public async Task GetComponentTypeLabelsAsync_ReadsTheLabelsOncePerEnvironment()
+    {
+        const string OtherDataverseUrl = "https://other.crm.dynamics.com";
+        var (client, handler) = Create(_ => Json(ComponentTypeLabelsJson));
+
+        var labels = await client.GetComponentTypeLabelsAsync(CancellationToken.None);
+        await client.GetComponentTypeLabelsAsync(CancellationToken.None);
+        client.SetDataverseUrl(OtherDataverseUrl);
+        await client.GetComponentTypeLabelsAsync(CancellationToken.None);
+
+        Assert.Equal(new[] { (7L, "Language generation"), (21L, "Agent skill") }, labels.Select(label => (label.Key, label.Value)).OrderBy(label => label.Key));
+        Assert.Equal(
+            new[] { DataverseUrl, OtherDataverseUrl }.Select(dataverseUrl => $"{dataverseUrl}/api/data/v9.2/EntityDefinitions(LogicalName='botcomponent')/Attributes(LogicalName='componenttype')/Microsoft.Dynamics.CRM.PicklistAttributeMetadata?$select=LogicalName&$expand=OptionSet($select=Options)"),
+            handler.Exchanges.Select(exchange => Uri.UnescapeDataString(exchange.Url)));
+    }
+
+    [Fact]
+    public async Task GetComponentTypeLabelsAsync_ConcurrentReadsOfOneEnvironmentShareOneRequest()
+    {
+        var gate = new TaskCompletionSource<bool>();
+        var (client, handler) = Create(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new GatedContent(gate.Task, ComponentTypeLabelsJson) });
+
+        var firstRead = client.GetComponentTypeLabelsAsync(CancellationToken.None);
+        var secondRead = client.GetComponentTypeLabelsAsync(CancellationToken.None);
+        gate.SetResult(true);
+
+        Assert.Same(await firstRead, await secondRead);
+        Assert.Single(handler.Exchanges);
+    }
+
+    [Fact]
+    public async Task GetComponentTypeLabelsAsync_AfterAFailedRead_ReadsAgain()
+    {
+        var responses = new Queue<HttpResponseMessage>(new[] { Failure(HttpStatusCode.Forbidden, "{\"error\":\"denied\"}"), Json(ComponentTypeLabelsJson) });
+        var (client, handler) = Create(_ => responses.Dequeue());
+
+        await Assert.ThrowsAsync<DataverseRequestException>(() => client.GetComponentTypeLabelsAsync(CancellationToken.None));
+        var labels = await client.GetComponentTypeLabelsAsync(CancellationToken.None);
+
+        Assert.Equal("Language generation", labels[7]);
+        Assert.Equal(2, handler.Exchanges.Count);
+    }
+
+    [Fact]
+    public async Task GetComponentTypeLabelsAsync_WhenOneCallerStopsWaiting_TheOtherStillGetsTheLabels()
+    {
+        var gate = new TaskCompletionSource<bool>();
+        var (client, handler) = Create(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new GatedContent(gate.Task, ComponentTypeLabelsJson) });
+        using var cancellation = new CancellationTokenSource();
+
+        var cancelledRead = client.GetComponentTypeLabelsAsync(cancellation.Token);
+        var otherRead = client.GetComponentTypeLabelsAsync(CancellationToken.None);
+        cancellation.Cancel();
+        gate.SetResult(true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledRead);
+        Assert.Equal("Language generation", (await otherRead)[7]);
+        Assert.Single(handler.Exchanges);
+    }
+
+    private const string ComponentTypeLabelsJson = "{\"OptionSet\":{\"Options\":[{\"Value\":7,\"Label\":{\"UserLocalizedLabel\":{\"Label\":\"Language generation\"}}},{\"Value\":21,\"Label\":{\"UserLocalizedLabel\":{\"Label\":\"Agent skill\"}}},{\"Value\":22,\"Label\":{\"UserLocalizedLabel\":null}}]}}";
+
+    private sealed class GatedContent(Task gate, string payload) : HttpContent
+    {
+        private readonly byte[] _payload = Encoding.UTF8.GetBytes(payload);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await gate;
+            await stream.WriteAsync(_payload);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = _payload.Length;
+            return true;
+        }
+    }
+
     private static (SyncDataverseClient Client, RecordingHandler Handler, List<string> IfMatches) CreateConnectorStore(Guid connectorId, Func<HttpResponseMessage> tableMetadata, long storedVersion)
     {
         var ifMatches = new List<string>();

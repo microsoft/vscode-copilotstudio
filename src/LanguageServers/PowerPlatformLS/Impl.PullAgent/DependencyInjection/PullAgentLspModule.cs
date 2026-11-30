@@ -94,6 +94,8 @@
             services.AddSingleton<IMethodHandler, ReattachAgentHandler>();
             services.AddSingleton<IMethodHandler, FinalizeRetargetHandler>();
             services.AddSingleton<IMethodHandler, ListKnowledgeFilesHandler>();
+            services.AddSingleton<IMethodHandler, ListReadOnlyComponentsHandler>();
+            services.AddSingleton<IMethodHandler, GetReadOnlyComponentHandler>();
             services.AddSingleton<IMethodHandler, DownloadKnowledgeFilesHandler>();
             services.AddSingleton<IMethodHandler, UploadKnowledgeFilesHandler>();
             services.AddSingleton<IMethodHandler, ListAgentConnectionsHandler>();

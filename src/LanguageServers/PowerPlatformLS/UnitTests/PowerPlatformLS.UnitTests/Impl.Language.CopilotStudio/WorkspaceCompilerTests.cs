@@ -17,6 +17,8 @@
     using Microsoft.PowerPlatformLS.Contracts.Lsp.Models;
     using Microsoft.PowerPlatformLS.Contracts.FileLayout;
     using Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.DependencyInjection;
+    using Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Exceptions;
+    using Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Models;
     using Microsoft.CopilotStudio.Sync;
     using Microsoft.CopilotStudio.Sync.Dataverse;
     using Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent;
@@ -823,29 +825,175 @@ inputType:
             var botDefinition = new BotDefinition.Builder { Entity = entity, Flows = { flow } }.Build();
             var botDefinitionJson = JsonSerializer.Serialize(botDefinition, ElementSerializer.CreateOptions());
 
+            return CompileWorkspace(
+                AgentWorkspaceRoot,
+                (".mcs/botdefinition.json", botDefinitionJson),
+                ("settings.mcs.yml", AgentSettingsText),
+                ("topics/InvokeFlowTopic.mcs.yml", topicYaml)).Compilation;
+        }
+
+        [Fact]
+        public void Compile_CacheWithUnknownComponentKind_CompilesWithoutIt()
+        {
+            var (compilation, _) = CompileWorkspace(
+                AgentWorkspaceRoot,
+                (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateDialogComponent(Guid.NewGuid(), GreetingSchemaName, GreetingTopicText), CloudCacheJson.CreateUnknownKindComponent("cr123_agent.future.Component"))),
+                ("settings.mcs.yml", AgentSettingsText),
+                ("agent.mcs.yml", AgentFileText),
+                ("topics/Greeting.mcs.yml", GreetingTopicText));
+
+            Assert.DoesNotContain(compilation.Model.Components, component => component is UnknownBotComponentBase);
+            Assert.Contains(compilation.Model.Components, component => component.SchemaNameString == GreetingSchemaName);
+        }
+
+        [Fact]
+        public void Compile_UnreadableCloudComponents_StayInTheCompiledDefinition()
+        {
+            var legacyId = Guid.NewGuid();
+            var unknownKindId = Guid.NewGuid();
+
+            var (compilation, _) = CompileWorkspace(
+                AgentWorkspaceRoot,
+                (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateDialogComponent(Guid.NewGuid(), GreetingSchemaName, GreetingTopicText), CloudCacheJson.CreateLegacyComponent(legacyId, "msdyn_bot.TransferCall.dialog.fr_FR.lg"), CloudCacheJson.CreateDialogComponent(unknownKindId, FutureSchemaName, FutureFileText))),
+                ("settings.mcs.yml", AgentSettingsText),
+                ("agent.mcs.yml", AgentFileText),
+                ("topics/Greeting.mcs.yml", GreetingTopicText));
+
+            Assert.Contains(compilation.Model.Components, component => component.Id == legacyId);
+            Assert.Contains(compilation.Model.Components, component => component.Id == unknownKindId);
+        }
+
+        [Theory]
+        [InlineData("dialogs/" + FutureSchemaName + ".mcs.yml", FutureSchemaName, true)]
+        [InlineData("tools/FutureThing.mcs.yml", "cr123_agent.tool.FutureThing", true)]
+        [InlineData("tools/OtherThing.mcs.yml", "cr123_agent.tool.FutureThing", false)]
+        public void Compile_FileWithUnknownKind_IsReadOnlyOnlyWhenItsCloudCopyIsUnreadable(string relativePath, string cloudSchemaName, bool isReadOnly)
+        {
+            var (compilation, document, analyzer) = CompileWithUnknownKindFile(relativePath, cloudSchemaName);
+
+            Assert.Equal(isReadOnly ? 1 : 0, compilation.Errors.TryGetValue(document, out var errors) ? errors.OfType<ReadOnlyComponentException>().Count() : 0);
+            Assert.Equal(!isReadOnly, analyzer.TryGetUncompiledDocumentFailure(document, out _));
+        }
+
+        [Fact]
+        public void GetDiagnostics_ReadOnlyFile_ReportsOnlyTheReadOnlyWarning()
+        {
+            var (_, document, analyzer) = CompileWithUnknownKindFile("dialogs/" + FutureSchemaName + ".mcs.yml", FutureSchemaName);
+
+            var diagnostic = Assert.Single(analyzer.GetDiagnostics(document, default));
+
+            Assert.Equal(DiagnosticSeverity.Warning, diagnostic.Severity);
+            Assert.Equal(CacheOnlyComponents.DescribeReadOnlyFile("This file"), diagnostic.Message);
+        }
+
+        [Fact]
+        public void Compile_TypedFileWhoseCloudCopyIsUnreadable_GetsTheReadOnlyWarning()
+        {
+            var (compilation, documents) = CompileWorkspace(
+                AgentWorkspaceRoot,
+                (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateLegacyComponent(Guid.NewGuid(), GreetingSchemaName))),
+                ("settings.mcs.yml", AgentSettingsText),
+                ("agent.mcs.yml", AgentFileText),
+                ("topics/Greeting.mcs.yml", GreetingTopicText));
+
+            Assert.Single(compilation.Errors[documents[new FilePath(AgentWorkspaceRoot + "topics/Greeting.mcs.yml")]].OfType<ReadOnlyComponentException>());
+            Assert.Contains(compilation.Model.Components, component => component is DialogComponent && component.SchemaNameString == GreetingSchemaName);
+        }
+
+        public enum ReadOnlyRecordState
+        {
+            Missing,
+            ListsTheComponent,
+            Unreadable,
+        }
+
+        [Theory]
+        [InlineData(ReadOnlyRecordState.ListsTheComponent, true)]
+        [InlineData(ReadOnlyRecordState.Missing, false)]
+        [InlineData(ReadOnlyRecordState.Unreadable, true)]
+        public void Compile_ComponentWithoutFile_StaysInTheCompiledDefinitionOnlyWhenTheRecordProtectsIt(ReadOnlyRecordState recordState, bool kept)
+        {
+            var tempRoot = Path.Combine(Path.GetTempPath(), "WorkspaceCompilerRecordTest-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var secondTopicId = Guid.NewGuid();
+                Directory.CreateDirectory(Path.Combine(tempRoot, ".mcs"));
+                if (recordState != ReadOnlyRecordState.Missing)
+                {
+                    File.WriteAllText(Path.Combine(tempRoot, ReadOnlyComponentRecord.RecordPath.ToString()), recordState == ReadOnlyRecordState.ListsTheComponent ? $"{{\"{secondTopicId}\":\"cr123_agent.topic.Second\"}}" : "{\"truncated");
+                }
+
+                var (compilation, _) = CompileWorkspace(
+                    tempRoot.Replace('\\', '/') + "/",
+                    (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateDialogComponent(Guid.NewGuid(), GreetingSchemaName, GreetingTopicText), CloudCacheJson.CreateDialogComponent(secondTopicId, "cr123_agent.topic.Second", GreetingTopicText))),
+                    ("settings.mcs.yml", AgentSettingsText),
+                    ("agent.mcs.yml", AgentFileText),
+                    ("topics/Greeting.mcs.yml", GreetingTopicText));
+
+                Assert.Equal(kept, compilation.Model.Components.Any(component => component.Id == secondTopicId));
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+        }
+
+        [Theory]
+        [InlineData(GreetingTopicText + FutureActionText, GreetingTopicText + FutureActionText, DiagnosticSeverity.Warning, ObjectModelExtensions.UnchangedCloudElementMessage)]
+        [InlineData(GreetingTopicText + FutureActionText, GreetingTopicText, DiagnosticSeverity.Error, UnknownNodeMessage)]
+        [InlineData(GreetingTopicText + EditedFutureActionText, GreetingTopicText + FutureActionText, DiagnosticSeverity.Error, UnknownNodeMessage)]
+        public void GetDiagnostics_UnknownElement_IsAWarningOnlyWhenUnchangedFromTheCloudCopy(string localTopicText, string cloudTopicText, DiagnosticSeverity expectedSeverity, string expectedMessage)
+        {
+            var (compilation, documents) = CompileWorkspace(
+                AgentWorkspaceRoot,
+                (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateDialogComponent(Guid.NewGuid(), GreetingSchemaName, cloudTopicText))),
+                ("settings.mcs.yml", AgentSettingsText),
+                ("agent.mcs.yml", AgentFileText),
+                ("topics/Greeting.mcs.yml", localTopicText));
+            var analyzer = new McsCompilationAnalyzer(documents, compilation.Model, compilation.Errors);
+
+            var diagnostic = Assert.Single(analyzer.GetDiagnostics(documents[new FilePath(AgentWorkspaceRoot + "topics/Greeting.mcs.yml")].As<McsLspDocument>(), default), diagnostic => diagnostic.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning);
+
+            Assert.Equal(expectedSeverity, diagnostic.Severity);
+            Assert.Equal(expectedMessage, diagnostic.Message);
+        }
+
+        private const string AgentWorkspaceRoot = "c:/agent/";
+        private const string AgentSettingsText = "schemaName: cr123_agent\ncdsBotId: 00000000-0000-0000-0000-000000000010";
+        private const string AgentFileText = "instructions: test agent";
+        private const string GreetingSchemaName = "cr123_agent.topic.Greeting";
+        private const string FutureSchemaName = "cr123_agent.topic.FutureThing";
+        private const string FutureFileText = "kind: FutureTool\nmodelDescription: Future tool\n";
+        private const string GreetingTopicText = "kind: AdaptiveDialog\nbeginDialog:\n  kind: OnRecognizedIntent\n  id: main\n  intent: {}\n  actions:\n    - kind: SendActivity\n      id: sendMessage\n      activity: Hello\n";
+        private const string FutureActionText = "    - kind: FutureAction\n      id: futureAction\n      futureSetting: keep-me\n";
+        private const string EditedFutureActionText = "    - kind: FutureAction\n      id: futureAction\n      futureSetting: edited\n";
+        private const string UnknownNodeMessage = "Node is unknown to the system";
+
+        private static (Compilation<DefinitionBase> Compilation, McsLspDocument Document, McsCompilationAnalyzer Analyzer) CompileWithUnknownKindFile(string relativePath, string cloudSchemaName)
+        {
+            var (compilation, documents) = CompileWorkspace(
+                AgentWorkspaceRoot,
+                (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateDialogComponent(Guid.NewGuid(), GreetingSchemaName, GreetingTopicText), CloudCacheJson.CreateDialogComponent(Guid.NewGuid(), cloudSchemaName, FutureFileText))),
+                ("settings.mcs.yml", AgentSettingsText),
+                ("agent.mcs.yml", AgentFileText),
+                ("topics/Greeting.mcs.yml", GreetingTopicText),
+                (relativePath, FutureFileText));
+            return (compilation, documents[new FilePath(AgentWorkspaceRoot + relativePath)].As<McsLspDocument>(), new McsCompilationAnalyzer(documents, compilation.Model, compilation.Errors));
+        }
+
+        private static (Compilation<DefinitionBase> Compilation, IReadOnlyDictionary<FilePath, LspDocument> Documents) CompileWorkspace(string workspaceRoot, params (string RelativePath, string Text)[] files)
+        {
             var services = new ServiceCollection();
             services.Install(new McsLspModule());
             MockCoreWorkspaceBuilder(services);
             var serviceProvider = services.BuildServiceProvider();
-            var compiler = serviceProvider.GetRequiredService<IWorkspaceCompiler<DefinitionBase>>();
             var language = serviceProvider.GetRequiredService<ILanguageAbstraction>();
-
-            var workspacePath = new DirectoryPath("c:/agent/");
-            var documents = new Dictionary<FilePath, LspDocument>();
-
-            void AddDocument(string relativePath, string text)
-            {
-                var documentPath = new FilePath("c:/agent/" + relativePath);
-                documents[documentPath] = language.CreateDocument(documentPath, text, CultureInfo.InvariantCulture, workspacePath);
-            }
-
-            AddDocument(".mcs/botdefinition.json", botDefinitionJson);
-            AddDocument("settings.mcs.yml", "schemaName: cr123_agent\ncdsBotId: 00000000-0000-0000-0000-000000000010");
-            AddDocument("topics/InvokeFlowTopic.mcs.yml", topicYaml);
-
-            var compilation = compiler.Compile(documents, workspacePath);
-
-            return compilation;
+            var workspacePath = new DirectoryPath(workspaceRoot);
+            var documents = files.ToDictionary(file => new FilePath(workspaceRoot + file.RelativePath), file => language.CreateDocument(new FilePath(workspaceRoot + file.RelativePath), file.Text, CultureInfo.InvariantCulture, workspacePath));
+            return (serviceProvider.GetRequiredService<IWorkspaceCompiler<DefinitionBase>>().Compile(documents, workspacePath), documents);
         }
 
         private static FilePath SystemToAgentFilePath(string path)

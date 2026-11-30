@@ -57,6 +57,9 @@ export const EventDimensions = {
   /** Number of standalone workflows loaded. */
   workflowCount: 'workflowCount',
 
+  /** Number of an agent's components the extension keeps read-only. */
+  readOnlyComponentCount: 'readOnlyComponentCount',
+
   /** LSP method name (e.g., powerplatformls::getWorkspaceDetails). Uses :: to avoid PII flagging. */
   lspMethod: 'lspMethod',
 } as const;

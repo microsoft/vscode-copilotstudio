@@ -10,7 +10,9 @@
     using Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Completion;
     using Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Exceptions;
     using Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Validation;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
+    using System.Collections.Immutable;
     using System.Diagnostics;
     using System.Diagnostics.CodeAnalysis;
     using System.Linq;
@@ -27,6 +29,8 @@
         private readonly IReadOnlyDictionary<LspDocument, IEnumerable<Exception>> _workspaceErrors;
         private readonly IReadOnlyDictionary<FilePath, LspDocument> _documents;
         private readonly DefinitionBase _root;
+        private readonly Lazy<DefinitionBase?> _cloudCache;
+        private readonly ConcurrentDictionary<string, ImmutableArray<IUnknown>> _cloudUnknownElementsBySchemaName = new(StringComparer.Ordinal);
 
         public McsCompilationAnalyzer(
             IReadOnlyDictionary<FilePath, LspDocument> documents,
@@ -36,6 +40,7 @@
             _documents = documents;
             _root = root;
             _workspaceErrors = workspaceErrors;
+            _cloudCache = new Lazy<DefinitionBase?>(() => McsWorkspaceCompiler.ReadCloudCache(documents));
         }
 
         private const string UncompiledDocumentMessage = "Document was not compiled under the current Agent Definition.";
@@ -82,7 +87,7 @@
             IEnumerable<Diagnostic> diagnostics;
             if (currentFileRootElement == null)
             {
-                if (document.FileModel is SourceFileElement)
+                if (document.FileModel is SourceFileElement || IsReadOnlyDocument(document))
                 {
                     // ideally, this should be rooted in the definition base.
                     diagnostics = [];
@@ -148,14 +153,19 @@
         {
             var parentDocument = FindParentDocument(knownParent ?? botElement);
             var agentRootUri = GetAgentRootUri(parentDocument);
+            var isUnchangedCloudElement = IsUnchangedCloudElement(botElement);
             foreach (var diagnostic in botElement.Diagnostics)
             {
-                foreach (var lspDiagnostic in diagnostic.ToLspDiagnostics(botElement, parentDocument.MarkResolver, agentRootUri))
+                foreach (var lspDiagnostic in diagnostic.ToLspDiagnostics(botElement, parentDocument.MarkResolver, agentRootUri, isUnchangedCloudElement))
                 {
                     yield return lspDiagnostic;
                 }
             }
         }
+
+        private bool IsUnchangedCloudElement(BotElement element) => element is IUnknown unknownElement && element.ParentOfType<BotComponentBase>()?.SchemaNameString is { Length: > 0 } schemaName && _cloudUnknownElementsBySchemaName.GetOrAdd(schemaName, GetCloudUnknownElements).Any(cloudElement => Equals(cloudElement.RawData, unknownElement.RawData));
+
+        private ImmutableArray<IUnknown> GetCloudUnknownElements(string schemaName) => _cloudCache.Value?.TryGetComponentBySchemaName(schemaName, out var cloudComponent) == true && cloudComponent.RootElement is { } cloudRoot ? cloudRoot.DescendantsAndSelf().OfType<IUnknown>().ToImmutableArray() : ImmutableArray<IUnknown>.Empty;
 
         private static System.Uri? GetAgentRootUri(LspDocument document)
         {
@@ -191,7 +201,7 @@
 
         public bool TryGetUncompiledDocumentFailure(McsLspDocument document, [NotNullWhen(true)] out Exception? failure)
         {
-            if (document.FileModel is SourceFileElement || TryGetDocumentRoot(document, out _))
+            if (document.FileModel is SourceFileElement || TryGetDocumentRoot(document, out _) || IsReadOnlyDocument(document))
             {
                 failure = null;
                 return false;
@@ -203,6 +213,8 @@
             failure ??= new InvalidOperationException(UncompiledDocumentMessage);
             return true;
         }
+
+        private bool IsReadOnlyDocument(LspDocument document) => _workspaceErrors.TryGetValue(document, out var errors) && errors.Any(error => error is ReadOnlyComponentException);
 
         /// <summary>
         /// Returns a BotElement that properly wrapped under a <see cref="RootDefinition"/>.

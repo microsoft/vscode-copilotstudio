@@ -1,0 +1,64 @@
+// Copyright (C) Microsoft Corporation. All rights reserved.
+
+using Microsoft.Agents.ObjectModel;
+using Microsoft.Agents.ObjectModel.FileProjection;
+
+namespace Microsoft.CopilotStudio.McsCore;
+
+internal static class CacheOnlyComponents
+{
+    internal const string NewerToolMessage = "This agent was last synced by a newer version of the Copilot Studio extension, PAC or msagent. Update this tool and try again.";
+
+    internal static bool HasFileProjection(BotComponentBase component) => IsReadableRow(component) && component.RootElement is not IUnknownBotElement;
+
+    internal static bool IsCacheOnly(BotComponentBase component) => !HasFileProjection(component) || IsShared(component) || IsManagedAndNotCustomizable(component);
+
+    internal static bool IsListedReadOnly(BotComponentBase component) => !HasFileProjection(component) && !IsShared(component) && !IsManagedAndNotCustomizable(component);
+
+    internal static bool HasUnknownComponentKinds(DefinitionBase? definition) => definition?.Components.Any(component => component is UnknownBotComponentBase) == true;
+
+    internal static DefinitionBase WithoutUnknownComponentKinds(DefinitionBase definition) => HasUnknownComponentKinds(definition) ? definition.WithComponents(definition.Components.Where(component => component is not UnknownBotComponentBase)) : definition;
+
+    internal static bool HasUnreadableCloudCopy(BotComponentBase localComponent, DefinitionBase cloudCache) => IsUnreadableMatch(cloudCache, localComponent.SchemaNameString) || (localComponent.Id.HasValue && cloudCache.TryGetBotComponentById(localComponent.Id, out var cloudComponent) && !HasFileProjection(cloudComponent));
+
+    internal static bool HasUnreadableCloudCopy(BotElement fileModel, AgentFilePath relativePath, DefinitionBase cloudCache, IComponentPathResolver pathResolver, string? botName, AuthoringShape shape) => GetCandidateSchemaNames(fileModel, relativePath, cloudCache, pathResolver, botName, shape).Any(schemaName => IsUnreadableMatch(cloudCache, schemaName));
+
+    internal static string DescribeReadOnlyFile(string subject) => $"{subject} is read-only in this version because its cloud copy uses content this version can't read. Edit it in Copilot Studio; you can delete this file.";
+
+    private static bool IsReadableRow(BotComponentBase component) => component is not (LegacyOrUnknownComponent or UnknownBotComponentBase);
+
+    private static bool IsShared(BotComponentBase component) => component.ShareContext?.ReusePolicy is BotComponentReusePolicyWrapper reusePolicy && !reusePolicy.IsUnknown() && reusePolicy.Value is BotComponentReusePolicy.Private or BotComponentReusePolicy.Public;
+
+    private static bool IsManagedAndNotCustomizable(BotComponentBase component) => component.ManagedProperties is ManagedProperties managedProperties && managedProperties.IsManaged && !managedProperties.IsCustomizable;
+
+    private static bool IsUnreadableMatch(DefinitionBase cloudCache, string? schemaName) => schemaName is { Length: > 0 } && cloudCache.TryGetComponentBySchemaName(schemaName, out var cloudComponent) && !HasFileProjection(cloudComponent);
+
+    private static IEnumerable<string?> GetCandidateSchemaNames(BotElement fileModel, AgentFilePath relativePath, DefinitionBase cloudCache, IComponentPathResolver pathResolver, string? botName, AuthoringShape shape)
+    {
+        yield return McsFileParserCore.ReadMcsMetadata(fileModel).SchemaName;
+        yield return McsFileParserCore.DeriveSchemaName(LspProjectorService.Instance, fileModel, relativePath, new ProjectionContext(botName), shape);
+
+        foreach (var component in cloudCache.Components.Where(component => IsReadableRow(component) && component.RootElement is IUnknownBotElement && IsProjectedAt(component, cloudCache, pathResolver, relativePath)))
+        {
+            yield return component.SchemaNameString;
+        }
+
+        var pathWithoutExtension = relativePath.RemoveExtension().ToString();
+        foreach (var elementType in LspProjection.FolderToElementTypes.Where(entry => entry.Key.EndsWith("/", StringComparison.Ordinal) && pathWithoutExtension.StartsWith(entry.Key, StringComparison.OrdinalIgnoreCase)).SelectMany(entry => entry.Value))
+        {
+            yield return LspProjection.GetSchemaName(pathWithoutExtension, botName, elementType, shape);
+        }
+    }
+
+    private static bool IsProjectedAt(BotComponentBase component, DefinitionBase cloudCache, IComponentPathResolver pathResolver, AgentFilePath relativePath)
+    {
+        try
+        {
+            return string.Equals(pathResolver.GetComponentPath(component, cloudCache), relativePath.ToString(), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+}

@@ -112,6 +112,12 @@
           "id": "virtual-knowledge-files",
           "name": "Remote Knowledge Files",
           "icon": "./icons/copilot-studio.svg"
+        },
+        {
+          "id": "read-only-components",
+          "name": "Read-only Components",
+          "icon": "./icons/copilot-studio.svg",
+          "when": "mcs.hasReadOnlyComponents"
         }
       ]
     },

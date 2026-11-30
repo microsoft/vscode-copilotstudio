@@ -448,6 +448,16 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent
         }
 
         [Fact]
+        public void Handle_AnUnreadableCloudCache_AsksTheUserToUpdateTheTool()
+        {
+            var (code, message) = LspExceptionHandler.Handle(new UnreadableCloudCacheException(), _logger);
+
+            Assert.Equal(400, code);
+            Assert.Equal(Microsoft.CopilotStudio.McsCore.CacheOnlyComponents.NewerToolMessage, message);
+            Assert.Empty(_testLogger.Error);
+        }
+
+        [Fact]
         public async Task Handle_APushRefusedOverAnUnpublishedDraft_ReportsItToTheUserAndTagsItsNameAndEnvironment()
         {
             var workflowId = Guid.NewGuid();

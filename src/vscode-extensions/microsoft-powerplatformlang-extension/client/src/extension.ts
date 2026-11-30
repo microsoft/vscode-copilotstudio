@@ -8,6 +8,7 @@ import { TelemetryEventsKeys } from './constants';
 import { configureTreeView } from './clone/tree';
 import { initializeAgentDirectoryHandler } from './clone/agentDirectory';
 import { initializeWorkspaceManager } from './sync/workspaceManager';
+import { initializeReadOnlyComponents } from './readOnlyComponents/readOnlyComponents';
 import { initializeWorkspaceScm } from './sync/workspaceScm';
 import { initializeAgentChangesTree } from './sync/agentChangesTreeProvider';
 import { addWorkspaceChangeSubscription, getAllWorkspaces } from './sync/localWorkspaces';
@@ -77,6 +78,7 @@ export async function activate(context: vscode.ExtensionContext) {
   registerRemoteFileSystemProvider(context);
   configureTreeView(context);
   initializeWorkspaceManager(context);
+  initializeReadOnlyComponents(context);
   initializeWorkspaceScm(context);
   initializeAgentChangesTree(context);
   initializeVirtualKnowledgeTree(context);

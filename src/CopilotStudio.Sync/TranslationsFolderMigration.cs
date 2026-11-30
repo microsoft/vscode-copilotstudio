@@ -7,9 +7,9 @@ namespace Microsoft.CopilotStudio.Sync;
 
 internal static class TranslationsFolderMigration
 {
-    internal static void Migrate(IFileAccessor fileAccessor, DefinitionBase definition, string botName, Func<BotComponentBase, AgentFilePath> resolveComponentPath, Action<string> reportProgress)
+    internal static void Migrate(IFileAccessor fileAccessor, IEnumerable<BotComponentBase> components, string botName, Func<BotComponentBase, AgentFilePath> resolveComponentPath, Action<string> reportProgress)
     {
-        foreach (var component in definition.Components)
+        foreach (var component in components)
         {
             var componentPath = resolveComponentPath(component);
             if (!fileAccessor.Exists(componentPath) && TryGetLegacyPath(componentPath, component, botName, out var legacyPath) && fileAccessor.Exists(legacyPath))
