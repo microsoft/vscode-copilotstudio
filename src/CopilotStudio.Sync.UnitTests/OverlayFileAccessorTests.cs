@@ -1,5 +1,6 @@
 // Copyright (C) Microsoft Corporation. All rights reserved.
 
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using Microsoft.CopilotStudio.McsCore;
@@ -408,6 +409,47 @@ public sealed class OverlayFileAccessorTests : IDisposable
         Assert.Equal(!ignoresCase, accessor.Exists(new AgentFilePath("A.txt")));
     }
 
+    [Fact]
+    public void Overlay_InAnEmptyWorkspace_ComparesNamesByTheRuleTheFileSystemReports()
+    {
+        var ignoresCase = DiskIgnoresCaseUnder(_testPath);
+
+        using var overlay = _factory.Begin();
+        var accessor = _factory.Create(_workspace);
+        Write(accessor, "A.txt", "upper");
+        Write(accessor, "Added/B.txt", "added");
+
+        Assert.Equal(ignoresCase, accessor.Exists(new AgentFilePath("a.txt")));
+        Assert.Equal(ignoresCase, accessor.Exists(new AgentFilePath("added/b.txt")));
+        Write(accessor, "a.txt", "lower");
+        Assert.Equal(ignoresCase ? ["A.txt", "Added/B.txt"] : ["A.txt", "Added/B.txt", "a.txt"], ListPaths(accessor, null, "*"));
+        Assert.Equal(ignoresCase ? "lower" : "upper", Read(accessor, "A.txt"));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(_workspacePath));
+    }
+
+    [Fact]
+    public void Overlay_InAnEmptyCaseSensitiveWindowsDirectory_KeepsNamesDifferingInCaseDistinct()
+    {
+        var sensitivePath = Path.Combine(_workspacePath, "Sensitive");
+        Directory.CreateDirectory(sensitivePath);
+        if (!OperatingSystem.IsWindows() || !TryMarkCaseSensitive(sensitivePath))
+        {
+            return;
+        }
+
+        using var overlay = _factory.Begin();
+        var accessor = _factory.Create(_workspace);
+        Write(accessor, "Sensitive/A.txt", "upper");
+        Write(accessor, "Sensitive/a.txt", "lower");
+        Write(accessor, "Sensitive/Added/B.txt", "added");
+
+        Assert.False(DiskPathComparer.FileSystemIgnoresCase(sensitivePath));
+        Assert.Equal("upper", Read(accessor, "Sensitive/A.txt"));
+        Assert.Equal("lower", Read(accessor, "Sensitive/a.txt"));
+        Assert.False(accessor.Exists(new AgentFilePath("Sensitive/Added/b.txt")));
+        Assert.True(accessor.Exists(new AgentFilePath("sensitive/A.txt")));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -553,14 +595,50 @@ public sealed class OverlayFileAccessorTests : IDisposable
     [Fact]
     public void DirectoryIgnoresCase_ReadsTheRuleFromTheDisk()
     {
-        WriteOnDisk(_testPath, "probe/CaseProbe.txt", "probe");
+        var ignoresCase = DiskIgnoresCaseUnder(_testPath);
         WriteOnDisk(_testPath, "digits/123", "digits");
         Directory.CreateDirectory(Path.Combine(_testPath, "empty"));
 
-        Assert.Equal(File.Exists(Path.Combine(_testPath, "probe", "caseprobe.txt")), DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "probe")));
-        Assert.Null(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "digits")));
-        Assert.Null(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "empty")));
-        Assert.Null(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "missing")));
+        Assert.Equal(ignoresCase, DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "probe")));
+        Assert.Equal(ignoresCase, DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "digits")) == true);
+        Assert.Equal(ignoresCase, DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "empty")) == true);
+        Assert.Equal(ignoresCase, DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "missing", "deeper")) == true);
+        Assert.Null(DiskPathComparer.FileSystemIgnoresCase(Path.Combine(_testPath, "missing")));
+    }
+
+    [Fact]
+    public void DirectoryIgnoresCase_AsksTheFileSystemOnlyWhenTheEntriesCannotShowTheRule()
+    {
+        var ignoresCase = DiskIgnoresCaseUnder(_testPath);
+        WriteOnDisk(_testPath, "digits/123", "digits");
+        Directory.CreateDirectory(Path.Combine(_testPath, "empty"));
+        var askedDirectories = new List<string>();
+        Func<string, bool?> fileSystemIgnoresCase = directory =>
+        {
+            askedDirectories.Add(directory);
+            return !ignoresCase;
+        };
+
+        Assert.Equal(ignoresCase, DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "probe"), fileSystemIgnoresCase));
+        Assert.Equal(!ignoresCase, DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "digits"), fileSystemIgnoresCase));
+        Assert.Equal(!ignoresCase, DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "empty"), fileSystemIgnoresCase));
+        Assert.Equal([Path.Combine(_testPath, "digits"), Path.Combine(_testPath, "empty")], askedDirectories);
+    }
+
+    [Fact]
+    public void DirectoryIgnoresCase_ForADirectoryMissingOnDisk_TakesTheRuleOfTheNearestDirectoryOnDisk()
+    {
+        var ignoringPath = Path.Combine(_testPath, "ignoring");
+        var respectingPath = Path.Combine(ignoringPath, "123");
+        var undecidedPath = Path.Combine(_testPath, "undecided");
+        Directory.CreateDirectory(respectingPath);
+        Directory.CreateDirectory(undecidedPath);
+        Func<string, bool?> fileSystemIgnoresCase = directory => directory == ignoringPath ? true : directory == respectingPath ? false : null;
+
+        Assert.True(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(ignoringPath, "added", "deeper"), fileSystemIgnoresCase));
+        Assert.False(DiskPathComparer.DirectoryIgnoresCase(respectingPath, fileSystemIgnoresCase));
+        Assert.False(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(respectingPath, "added"), fileSystemIgnoresCase));
+        Assert.Null(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(undecidedPath, "added"), fileSystemIgnoresCase));
     }
 
     [Fact]
@@ -922,6 +1000,19 @@ public sealed class OverlayFileAccessorTests : IDisposable
         var fullPath = Path.Combine(rootPath, relativePath);
         new FileInfo(fullPath).Directory?.Create();
         File.WriteAllText(fullPath, content);
+    }
+
+    private static bool DiskIgnoresCaseUnder(string rootPath)
+    {
+        WriteOnDisk(rootPath, "probe/CaseProbe.txt", "probe");
+        return File.Exists(Path.Combine(rootPath, "probe", "caseprobe.txt"));
+    }
+
+    private static bool TryMarkCaseSensitive(string directoryPath)
+    {
+        using var fileSystemUtility = Process.Start(new ProcessStartInfo("fsutil", ["file", "setCaseSensitiveInfo", directoryPath, "enable"]) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true });
+        fileSystemUtility?.WaitForExit();
+        return fileSystemUtility?.ExitCode == 0;
     }
 
     private static SortedDictionary<string, string> ReadDisk(string rootPath)

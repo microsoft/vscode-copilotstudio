@@ -8,9 +8,21 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 internal sealed class DiskPathComparer : IEqualityComparer<string>
 {
+    private const uint FileReadAttributes = 0x80;
+
+    private const uint FileFlagBackupSemantics = 0x02000000;
+
+    private const int FileCaseSensitiveInformationClass = 23;
+
+    private const uint CaseSensitiveDirectoryFlag = 0x1;
+
+    private const int PathConfigurationCaseSensitive = 11;
+
     private readonly Func<string, bool?> directoryIgnoresCase;
 
     private readonly ConcurrentDictionary<string, bool?> caseRulesByDirectory = new ConcurrentDictionary<string, bool?>(StringComparer.Ordinal);
@@ -24,17 +36,25 @@ internal sealed class DiskPathComparer : IEqualityComparer<string>
 
     public int GetHashCode(string key) => StringComparer.OrdinalIgnoreCase.GetHashCode(key);
 
-    internal static bool? DirectoryIgnoresCase(string directory)
+    internal static bool? DirectoryIgnoresCase(string directory) => DirectoryIgnoresCase(directory, FileSystemIgnoresCase);
+
+    internal static bool? DirectoryIgnoresCase(string directory, Func<string, bool?> fileSystemIgnoresCase)
     {
         try
         {
-            return IgnoresCaseAmong(new HashSet<string>(new DirectoryInfo(directory).EnumerateFileSystemInfos().Select(entry => entry.Name), StringComparer.Ordinal), name => File.Exists(Path.Combine(directory, name)) || Directory.Exists(Path.Combine(directory, name)));
+            return IgnoresCaseAmong(new HashSet<string>(new DirectoryInfo(directory).EnumerateFileSystemInfos().Select(entry => entry.Name), StringComparer.Ordinal), name => File.Exists(Path.Combine(directory, name)) || Directory.Exists(Path.Combine(directory, name))) ?? fileSystemIgnoresCase(directory);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return Path.GetDirectoryName(directory) is { } parentDirectory ? DirectoryIgnoresCase(parentDirectory, fileSystemIgnoresCase) : null;
         }
         catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
         {
             return null;
         }
     }
+
+    internal static bool? FileSystemIgnoresCase(string directory) => OperatingSystem.IsWindows() ? WindowsDirectoryIgnoresCase(directory) : OperatingSystem.IsMacOS() ? MacVolumeIgnoresCase(directory) : null;
 
     internal static bool? IgnoresCaseAmong(ISet<string> entryNames, Func<string, bool> entryExists)
     {
@@ -67,6 +87,24 @@ internal sealed class DiskPathComparer : IEqualityComparer<string>
 
         return new string(characters);
     }
+
+    private static bool? WindowsDirectoryIgnoresCase(string directory)
+    {
+        using var directoryHandle = CreateFile(directory, FileReadAttributes, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero, FileMode.Open, FileFlagBackupSemantics, IntPtr.Zero);
+        return !directoryHandle.IsInvalid && GetFileInformationByHandleEx(directoryHandle, FileCaseSensitiveInformationClass, out var caseSensitiveFlags, sizeof(uint)) ? (caseSensitiveFlags & CaseSensitiveDirectoryFlag) == 0 : null;
+    }
+
+    private static bool? MacVolumeIgnoresCase(string directory) => PathConfiguration(directory, PathConfigurationCaseSensitive) switch { 0 => true, 1 => false, _ => null };
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFile(string fileName, uint desiredAccess, FileShare shareMode, IntPtr securityAttributes, FileMode creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int fileInformationClass, out uint fileInformation, uint bufferSize);
+
+    [DllImport("libc", EntryPoint = "pathconf")]
+    private static extern nint PathConfiguration([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int name);
 
     private bool DiskIgnoresCaseDifferences(string key, string otherKey, int length)
     {
