@@ -46,8 +46,12 @@ public static class SyncServiceRegistrations
         }
         else if (storageMode == SyncStorageMode.Overlay)
         {
+#if NETSTANDARD2_0
+            throw new PlatformNotSupportedException("SyncStorageMode.Overlay requires .NET 10 or later.");
+#else
             services.AddSingleton<OverlayFileAccessorFactory>();
             services.AddSingleton<IFileAccessorFactory>(serviceProvider => serviceProvider.GetRequiredService<OverlayFileAccessorFactory>());
+#endif
         }
         else
         {

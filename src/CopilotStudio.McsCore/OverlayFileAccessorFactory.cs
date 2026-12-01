@@ -1,13 +1,13 @@
 // Copyright (C) Microsoft Corporation. All rights reserved.
 
+#if !NETSTANDARD2_0
 namespace Microsoft.CopilotStudio.McsCore;
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
-using System.Linq;
-using System.Runtime.InteropServices;
+using System.IO.Enumeration;
 using System.Threading;
 
 /// <summary>
@@ -29,21 +29,17 @@ public sealed class OverlayFileAccessorFactory : IFileAccessorFactory
     internal OverlayFileAccessorFactory(IFileAccessorFactory inner, Func<string, bool?>? directoryIgnoresCase = null)
     {
         this.inner = inner;
-        this.directoryIgnoresCase = directoryIgnoresCase ?? WorkspaceOverlay.DirectoryIgnoresCase;
+        this.directoryIgnoresCase = directoryIgnoresCase ?? DiskPathComparer.DirectoryIgnoresCase;
     }
 
     public bool IsMemoryBacked => false;
 
+    internal WorkspaceOverlay? ActiveOverlay => this.activeOverlay.Value is { IsActive: true } overlay ? overlay : null;
+
     public IFileAccessor Create(DirectoryPath root)
     {
         var accessor = this.inner.Create(root);
-        if (this.activeOverlay.Value is not { } overlay)
-        {
-            return accessor;
-        }
-
-        var rootKey = WorkspaceOverlay.DirectoryKeyOf(root.ToString());
-        return overlay.Holds(rootKey) ? new OverlayFileAccessor(accessor, root, rootKey, overlay) : accessor;
+        return this.ActiveOverlay is { } overlay ? new OverlayFileAccessor(accessor, root, overlay) : new OverlayRoutingFileAccessor(this, accessor, root);
     }
 
     public void Release(DirectoryPath root) => this.inner.Release(root);
@@ -53,12 +49,12 @@ public sealed class OverlayFileAccessorFactory : IFileAccessorFactory
     /// </summary>
     public WorkspaceOverlay Begin()
     {
-        if (this.activeOverlay.Value is { IsActive: true })
+        if (this.ActiveOverlay is not null)
         {
             throw new InvalidOperationException("This flow already has an active workspace overlay. Dispose it before beginning another.");
         }
 
-        var overlay = new WorkspaceOverlay(this.activeOverlay, this.directoryIgnoresCase);
+        var overlay = new WorkspaceOverlay(this.activeOverlay, new DiskPathComparer(this.directoryIgnoresCase));
         this.activeOverlay.Value = overlay;
         return overlay;
     }
@@ -69,15 +65,11 @@ public sealed class OverlayFileAccessorFactory : IFileAccessorFactory
 /// </summary>
 public sealed class WorkspaceOverlay : IDisposable
 {
-    internal static readonly bool PlatformIgnoresCase = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
-
     private readonly object gate = new object();
 
     private readonly AsyncLocal<WorkspaceOverlay?> activeOverlay;
 
-    private readonly Func<string, bool?> directoryIgnoresCase;
-
-    private readonly ConcurrentDictionary<string, bool?> caseRulesByDirectory = new ConcurrentDictionary<string, bool?>(StringComparer.Ordinal);
+    private readonly DiskPathComparer pathComparer;
 
     private readonly Dictionary<string, HeldFile> files;
 
@@ -87,11 +79,11 @@ public sealed class WorkspaceOverlay : IDisposable
 
     private volatile bool ended;
 
-    internal WorkspaceOverlay(AsyncLocal<WorkspaceOverlay?> activeOverlay, Func<string, bool?> directoryIgnoresCase)
+    internal WorkspaceOverlay(AsyncLocal<WorkspaceOverlay?> activeOverlay, DiskPathComparer pathComparer)
     {
         this.activeOverlay = activeOverlay;
-        this.directoryIgnoresCase = directoryIgnoresCase;
-        this.files = new Dictionary<string, HeldFile>(new PathKeyComparer(this));
+        this.pathComparer = pathComparer;
+        this.files = new Dictionary<string, HeldFile>(pathComparer);
     }
 
     internal bool IsActive => !this.ended;
@@ -147,43 +139,9 @@ public sealed class WorkspaceOverlay : IDisposable
         return fullPath[fullPath.Length - 1] == Path.DirectorySeparatorChar ? fullPath : fullPath + Path.DirectorySeparatorChar;
     }
 
-    internal static bool? DirectoryIgnoresCase(string directory)
-    {
-        try
-        {
-            return IgnoresCaseAmong(new HashSet<string>(new DirectoryInfo(directory).EnumerateFileSystemInfos().Select(entry => entry.Name), StringComparer.Ordinal), name => File.Exists(Path.Combine(directory, name)) || Directory.Exists(Path.Combine(directory, name)));
-        }
-        catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
+    internal bool SamePath(string key, string otherKey) => this.pathComparer.Equals(key, otherKey);
 
-    internal static bool? IgnoresCaseAmong(ISet<string> entryNames, Func<string, bool> entryExists)
-    {
-        foreach (var name in entryNames)
-        {
-            var swappedName = SwapAsciiCase(name);
-            if (!string.Equals(swappedName, name, StringComparison.Ordinal))
-            {
-                return !entryNames.Contains(swappedName) && entryExists(swappedName);
-            }
-        }
-
-        return null;
-    }
-
-    internal bool SamePath(string key, string otherKey) => string.Equals(key, otherKey, StringComparison.Ordinal) || (string.Equals(key, otherKey, StringComparison.OrdinalIgnoreCase) && this.DiskIgnoresCaseDifferences(key, otherKey, key.Length));
-
-    internal bool IsAtOrUnder(string key, string directoryKey) => key.StartsWith(directoryKey, StringComparison.Ordinal) || (key.StartsWith(directoryKey, StringComparison.OrdinalIgnoreCase) && this.DiskIgnoresCaseDifferences(key, directoryKey, directoryKey.Length));
-
-    internal bool Holds(string directoryKey)
-    {
-        lock (this.gate)
-        {
-            return !this.ended && !this.IsAtOrUnderAny(directoryKey, this.writeThroughDirectories);
-        }
-    }
+    internal bool IsAtOrUnder(string key, string directoryKey) => this.pathComparer.IsAtOrUnder(key, directoryKey);
 
     internal bool WritesThrough(string key)
     {
@@ -219,20 +177,32 @@ public sealed class WorkspaceOverlay : IDisposable
         }
     }
 
-    internal void Delete(string key)
+    internal bool TryHoldDelete(string key)
     {
         lock (this.gate)
         {
             this.ThrowIfEnded();
+            if (this.IsAtOrUnderAny(key, this.writeThroughDirectories))
+            {
+                return false;
+            }
+
             this.files[key] = HeldFile.Deleted;
+            return true;
         }
     }
 
-    internal List<string> DeleteDirectory(string directoryKey)
+    internal bool TryHoldDeleteDirectory(string directoryKey, [NotNullWhen(true)] out List<string>? writtenThroughDirectories)
     {
         lock (this.gate)
         {
             this.ThrowIfEnded();
+            if (this.IsAtOrUnderAny(directoryKey, this.writeThroughDirectories))
+            {
+                writtenThroughDirectories = null;
+                return false;
+            }
+
             this.RemoveFilesUnder(directoryKey);
             if (!this.IsAtOrUnderAny(directoryKey, this.deletedDirectories))
             {
@@ -240,16 +210,17 @@ public sealed class WorkspaceOverlay : IDisposable
                 this.deletedDirectories.Add(directoryKey);
             }
 
-            return this.writeThroughDirectories.FindAll(directory => this.IsAtOrUnder(directory, directoryKey));
+            writtenThroughDirectories = this.writeThroughDirectories.FindAll(directory => this.IsAtOrUnder(directory, directoryKey));
+            return true;
         }
     }
 
-    internal bool Move(string sourceKey, string targetKey)
+    internal bool TryMove(string sourceKey, string targetKey)
     {
         lock (this.gate)
         {
             this.ThrowIfEnded();
-            if (!this.files.TryGetValue(sourceKey, out var file) || file.Content is null)
+            if (this.IsAtOrUnderAny(targetKey, this.writeThroughDirectories) || !this.files.TryGetValue(sourceKey, out var file) || file.Content is null)
             {
                 return false;
             }
@@ -286,22 +257,6 @@ public sealed class WorkspaceOverlay : IDisposable
         }
     }
 
-    private static string SwapAsciiCase(string name)
-    {
-        var characters = name.ToCharArray();
-        for (var index = 0; index < characters.Length; index++)
-        {
-            characters[index] = characters[index] switch
-            {
-                >= 'a' and <= 'z' => (char)(characters[index] - 'a' + 'A'),
-                >= 'A' and <= 'Z' => (char)(characters[index] - 'A' + 'a'),
-                var character => character,
-            };
-        }
-
-        return new string(characters);
-    }
-
     private bool Overlaps(string directory, string otherDirectory) => this.IsAtOrUnder(directory, otherDirectory) || this.IsAtOrUnder(otherDirectory, directory);
 
     private bool IsAtOrUnderAny(string key, List<string> directories)
@@ -315,32 +270,6 @@ public sealed class WorkspaceOverlay : IDisposable
         }
 
         return false;
-    }
-
-    private bool DiskIgnoresCaseDifferences(string key, string otherKey, int length)
-    {
-        for (var index = Path.GetPathRoot(otherKey)?.Length ?? 0; index < length; index++)
-        {
-            if (key[index] != otherKey[index] && !this.IgnoresCase(otherKey.Substring(0, otherKey.LastIndexOf(Path.DirectorySeparatorChar, index) + 1)))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private bool IgnoresCase(string path)
-    {
-        for (var directory = Path.GetDirectoryName(path); !string.IsNullOrEmpty(directory); directory = Path.GetDirectoryName(directory))
-        {
-            if (this.caseRulesByDirectory.GetOrAdd(directory, this.directoryIgnoresCase) is { } ignoresCase)
-            {
-                return ignoresCase;
-            }
-        }
-
-        return PlatformIgnoresCase;
     }
 
     private void SetFile(string key, HeldFile file)
@@ -392,25 +321,15 @@ public sealed class WorkspaceOverlay : IDisposable
 
         internal int Length { get; }
     }
-
-    private sealed class PathKeyComparer : IEqualityComparer<string>
-    {
-        private readonly WorkspaceOverlay overlay;
-
-        internal PathKeyComparer(WorkspaceOverlay overlay)
-        {
-            this.overlay = overlay;
-        }
-
-        public bool Equals(string? key, string? otherKey) => key is null || otherKey is null ? ReferenceEquals(key, otherKey) : this.overlay.SamePath(key, otherKey);
-
-        public int GetHashCode(string key) => StringComparer.OrdinalIgnoreCase.GetHashCode(key);
-    }
 }
 
 internal sealed class OverlayFileAccessor : IFileAccessor
 {
     private const string ReplaceStagingSuffix = ".replace.tmp";
+
+    private static readonly bool PlatformIgnoresCase = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
+
+    private static readonly char[] PatternSeparators = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
 
     private readonly IFileAccessor inner;
 
@@ -422,12 +341,12 @@ internal sealed class OverlayFileAccessor : IFileAccessor
 
     private readonly WorkspaceOverlay overlay;
 
-    internal OverlayFileAccessor(IFileAccessor inner, DirectoryPath root, string rootKey, WorkspaceOverlay overlay)
+    internal OverlayFileAccessor(IFileAccessor inner, DirectoryPath root, WorkspaceOverlay overlay)
     {
         this.inner = inner;
         this.root = root;
         this.rootPath = root.ToString();
-        this.rootKey = rootKey;
+        this.rootKey = WorkspaceOverlay.DirectoryKeyOf(this.rootPath);
         this.overlay = overlay;
     }
 
@@ -459,27 +378,21 @@ internal sealed class OverlayFileAccessor : IFileAccessor
 
     public void Delete(AgentFilePath path)
     {
-        var key = this.KeyOf(path);
-        if (this.overlay.WritesThrough(key))
+        if (!this.overlay.TryHoldDelete(this.KeyOf(path)))
         {
             this.inner.Delete(path);
-        }
-        else
-        {
-            this.overlay.Delete(key);
         }
     }
 
     public void DeleteDirectory(AgentFilePath path)
     {
-        var directoryKey = this.DirectoryKeyOf(path);
-        if (this.overlay.WritesThrough(directoryKey))
+        if (!this.overlay.TryHoldDeleteDirectory(this.DirectoryKeyOf(path), out var writtenThroughDirectories))
         {
             this.inner.DeleteDirectory(path);
             return;
         }
 
-        foreach (var writtenThrough in this.overlay.DeleteDirectory(directoryKey))
+        foreach (var writtenThrough in writtenThroughDirectories)
         {
             this.inner.DeleteDirectory(new AgentFilePath(writtenThrough.Substring(this.rootKey.Length).TrimEnd(Path.DirectorySeparatorChar).Replace('\\', '/')));
         }
@@ -489,15 +402,13 @@ internal sealed class OverlayFileAccessor : IFileAccessor
     {
         var sourceKey = this.KeyOf(sourcePath);
         var targetKey = this.KeyOf(targetPath);
-        var sourceWritesThrough = this.overlay.WritesThrough(sourceKey);
-        var targetWritesThrough = this.overlay.WritesThrough(targetKey);
-        if (sourceWritesThrough && targetWritesThrough)
+        if (this.overlay.WritesThrough(sourceKey) && this.overlay.WritesThrough(targetKey))
         {
             this.inner.Replace(sourcePath, targetPath);
             return;
         }
 
-        if (!sourceWritesThrough && !targetWritesThrough && this.overlay.Move(sourceKey, targetKey))
+        if (this.overlay.TryMove(sourceKey, targetKey))
         {
             return;
         }
@@ -529,10 +440,12 @@ internal sealed class OverlayFileAccessor : IFileAccessor
 
     public IEnumerable<AgentFilePath> ListFiles(string? relativeFolder = null, string filePattern = "*.*")
     {
-        var folder = relativeFolder?.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
-        var directoryKey = WorkspaceOverlay.DirectoryKeyOf(string.IsNullOrEmpty(folder) ? this.rootPath : Path.Combine(this.rootPath, folder));
+        var nameStart = Path.IsPathRooted(filePattern) ? 0 : filePattern.LastIndexOfAny(PatternSeparators) + 1;
+        var searchFolder = Path.Combine(relativeFolder?.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar) ?? string.Empty, filePattern.Substring(0, nameStart));
+        var namePattern = filePattern.Substring(nameStart);
+        var directoryKey = WorkspaceOverlay.DirectoryKeyOf(Path.Combine(this.rootPath, searchFolder));
         var held = this.overlay.Snapshot(directoryKey, out var hidesFromDisk);
-        foreach (var path in this.inner.ListFiles(relativeFolder, filePattern))
+        foreach (var path in this.inner.ListFiles(searchFolder, namePattern))
         {
             if (hidesFromDisk is null || !hidesFromDisk(this.KeyOf(path)))
             {
@@ -546,70 +459,17 @@ internal sealed class OverlayFileAccessor : IFileAccessor
         }
 
         var folderPath = directoryKey.Substring(this.rootKey.Length);
+        var expression = Win32Expression(namePattern);
         foreach (var key in held)
         {
-            if (MatchesFilePattern(filePattern, key.Substring(key.LastIndexOf(Path.DirectorySeparatorChar) + 1)))
+            if (FileSystemName.MatchesWin32Expression(expression, key.AsSpan(key.LastIndexOf(Path.DirectorySeparatorChar) + 1), PlatformIgnoresCase))
             {
                 yield return new AgentFilePath((folderPath + key.Substring(directoryKey.Length)).Replace('\\', '/'));
             }
         }
     }
 
-    private static bool MatchesFilePattern(string filePattern, string fileName) => filePattern.Length == 0 || filePattern == "*" || filePattern == "*.*" || filePattern == "." || MatchesFilePatternFrom(filePattern, 0, fileName, 0);
-
-    private static bool MatchesFilePatternFrom(string filePattern, int patternIndex, string fileName, int nameIndex)
-    {
-        for (; patternIndex < filePattern.Length; patternIndex++)
-        {
-            var patternCharacter = filePattern[patternIndex];
-            if (patternCharacter == '*')
-            {
-                var stopsAtFinalPeriod = patternIndex == filePattern.Length - 2 && filePattern[filePattern.Length - 1] == '.';
-                var finalPeriod = stopsAtFinalPeriod ? fileName.LastIndexOf('.') : -1;
-                var lastEnd = finalPeriod >= nameIndex ? finalPeriod + 1 : fileName.Length;
-                for (var end = nameIndex; end <= lastEnd; end++)
-                {
-                    if (MatchesFilePatternFrom(filePattern, stopsAtFinalPeriod ? filePattern.Length : patternIndex + 1, fileName, end))
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-
-            var nameEnded = nameIndex == fileName.Length;
-            if (patternCharacter == '?')
-            {
-                if (!nameEnded && (fileName[nameIndex] != '.' || patternIndex == filePattern.Length - 1))
-                {
-                    nameIndex++;
-                }
-            }
-            else if (patternCharacter == '.' && patternIndex < filePattern.Length - 1 && (filePattern[patternIndex + 1] == '*' || filePattern[patternIndex + 1] == '?'))
-            {
-                if (!nameEnded)
-                {
-                    if (fileName[nameIndex] != '.')
-                    {
-                        return false;
-                    }
-
-                    nameIndex++;
-                }
-            }
-            else if (!nameEnded && (WorkspaceOverlay.PlatformIgnoresCase ? char.ToUpperInvariant(patternCharacter) == char.ToUpperInvariant(fileName[nameIndex]) : patternCharacter == fileName[nameIndex]))
-            {
-                nameIndex++;
-            }
-            else
-            {
-                return false;
-            }
-        }
-
-        return nameIndex == fileName.Length;
-    }
+    private static string Win32Expression(string namePattern) => namePattern == "." ? "*" : FileSystemName.TranslateWin32Expression(Path.DirectorySeparatorChar == '\\' ? namePattern : namePattern.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace(">", "\\>").Replace("<", "\\<"));
 
     private string KeyOf(AgentFilePath path) => Path.GetFullPath(this.rootPath + path.ToString());
 
@@ -641,3 +501,38 @@ internal sealed class OverlayFileAccessor : IFileAccessor
         }
     }
 }
+
+internal sealed class OverlayRoutingFileAccessor : IFileAccessor
+{
+    private readonly OverlayFileAccessorFactory factory;
+
+    private readonly IFileAccessor inner;
+
+    private readonly DirectoryPath root;
+
+    internal OverlayRoutingFileAccessor(OverlayFileAccessorFactory factory, IFileAccessor inner, DirectoryPath root)
+    {
+        this.factory = factory;
+        this.inner = inner;
+        this.root = root;
+    }
+
+    public bool Exists(AgentFilePath path) => this.AccessorForCallingFlow().Exists(path);
+
+    public void CreateHiddenDirectory(AgentFilePath path) => this.AccessorForCallingFlow().CreateHiddenDirectory(path);
+
+    public Stream OpenWrite(AgentFilePath path) => this.AccessorForCallingFlow().OpenWrite(path);
+
+    public Stream OpenRead(AgentFilePath path) => this.AccessorForCallingFlow().OpenRead(path);
+
+    public void Delete(AgentFilePath path) => this.AccessorForCallingFlow().Delete(path);
+
+    public void DeleteDirectory(AgentFilePath path) => this.AccessorForCallingFlow().DeleteDirectory(path);
+
+    public void Replace(AgentFilePath sourcePath, AgentFilePath targetPath) => this.AccessorForCallingFlow().Replace(sourcePath, targetPath);
+
+    public IEnumerable<AgentFilePath> ListFiles(string? relativeFolder = null, string filePattern = "*.*") => this.AccessorForCallingFlow().ListFiles(relativeFolder, filePattern);
+
+    private IFileAccessor AccessorForCallingFlow() => this.factory.ActiveOverlay is { } overlay ? new OverlayFileAccessor(this.inner, this.root, overlay) : this.inner;
+}
+#endif

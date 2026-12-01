@@ -57,15 +57,58 @@ public sealed class OverlayFileAccessorTests : IDisposable
     }
 
     [Fact]
-    public void Create_WithoutAnOverlay_WritesToTheDisk()
+    public void Create_OutsideAnOverlay_HoldsWritesOnlyWhileTheCallingFlowHasOne()
     {
+        var copyPath = Path.Combine(_testPath, "copy");
+        SeedDisk(_workspacePath);
+        SeedDisk(copyPath);
+        var physical = new FileAccessorFactory().Create(ToDirectoryPath(copyPath));
+        ChangeFiles(physical);
+        physical.CreateHiddenDirectory(new AgentFilePath(".hidden"));
+        var diskBefore = ReadDisk(_workspacePath);
         var accessor = _factory.Create(_workspace);
 
-        Write(accessor, "settings.mcs.yml", "disk");
+        using (_factory.Begin())
+        {
+            ChangeFiles(accessor);
+            accessor.CreateHiddenDirectory(new AgentFilePath(".hidden"));
 
-        Assert.False(_factory.IsMemoryBacked);
-        Assert.Equal("disk", File.ReadAllText(Path.Combine(_workspacePath, "settings.mcs.yml")));
-        Assert.IsType(new FileAccessorFactory().Create(_workspace).GetType(), accessor);
+            Assert.Equal(ListPaths(physical, null, "*"), ListPaths(accessor, null, "*"));
+            Assert.Equal("changed", Read(accessor, "topics/Greeting.mcs.yml"));
+            Assert.False(accessor.Exists(new AgentFilePath("topics/Goodbye.mcs.yml")));
+            Assert.Equal(diskBefore, ReadDisk(_workspacePath));
+        }
+
+        Assert.Equal("topics/Greeting.mcs.yml", Read(accessor, "topics/Greeting.mcs.yml"));
+        Assert.True(accessor.Exists(new AgentFilePath("topics/Goodbye.mcs.yml")));
+
+        ChangeFiles(accessor);
+        accessor.CreateHiddenDirectory(new AgentFilePath(".hidden"));
+
+        Assert.Equal(ReadDisk(copyPath), ReadDisk(_workspacePath));
+    }
+
+    [Fact]
+    public void LeaseWorkspace_TakenBeforeAnOverlay_HoldsWritesWhileItIsActive()
+    {
+        WriteOnDisk(_workspacePath, "settings.mcs.yml", "disk");
+        var diskBefore = ReadDisk(_workspacePath);
+        using var lease = _factory.LeaseWorkspace(_workspace);
+
+        using (_factory.Begin())
+        {
+            using var reacquired = _factory.LeaseWorkspace(_workspace);
+            Write(lease.Accessor, "settings.mcs.yml", "held");
+            Write(reacquired.Accessor, "topics/Added.mcs.yml", "added");
+
+            Assert.Same(lease.Accessor, reacquired.Accessor);
+            Assert.Equal("held", Read(reacquired.Accessor, "settings.mcs.yml"));
+            Assert.Equal("added", Read(lease.Accessor, "topics/Added.mcs.yml"));
+            Assert.Equal(diskBefore, ReadDisk(_workspacePath));
+        }
+
+        Assert.Equal("disk", Read(lease.Accessor, "settings.mcs.yml"));
+        Assert.False(lease.Accessor.Exists(new AgentFilePath("topics/Added.mcs.yml")));
     }
 
     [Fact]
@@ -234,6 +277,14 @@ public sealed class OverlayFileAccessorTests : IDisposable
     [InlineData("knowledge", "*")]
     [InlineData(".mcs", "*.json")]
     [InlineData("missing", "*")]
+    [InlineData(null, "topics/*.mcs.yml")]
+    [InlineData(null, "topics/")]
+    [InlineData(null, "topics\\sub\\*")]
+    [InlineData(null, "added/*.*")]
+    [InlineData(null, "knowledge/files/*")]
+    [InlineData("agents", "Helper/*.yml")]
+    [InlineData(null, "<.mcs.yml")]
+    [InlineData("topics", ">reeting.mcs.yml")]
     public void ListFiles_UnderAnOverlay_ListsWhatTheDiskWouldHold(string? folder, string filePattern)
     {
         var copyPath = Path.Combine(_testPath, "copy");
@@ -267,6 +318,15 @@ public sealed class OverlayFileAccessorTests : IDisposable
         Write(accessor, "A.TXT", "held");
 
         Assert.Equal(ListPaths(new FileAccessorFactory().Create(ToDirectoryPath(copyPath)), null, "*.txt"), ListPaths(accessor, null, "*.txt"));
+    }
+
+    [Fact]
+    public void ListFiles_WithARootedPattern_ThrowsAsTheDiskAccessorDoes()
+    {
+        using var overlay = _factory.Begin();
+
+        Assert.Throws<ArgumentException>(() => new FileAccessorFactory().Create(_workspace).ListFiles(null, "/topics/*").ToList());
+        Assert.Throws<ArgumentException>(() => _factory.Create(_workspace).ListFiles(null, "/topics/*").ToList());
     }
 
     [Fact]
@@ -325,8 +385,8 @@ public sealed class OverlayFileAccessorTests : IDisposable
     [Fact]
     public void Overlay_ComparesPathsAsTheFileSystemDoes()
     {
-        WriteOnDisk(_testPath, "probe/CaseProbe.txt", "probe");
-        var ignoresCase = File.Exists(Path.Combine(_testPath, "probe", "caseprobe.txt"));
+        WriteOnDisk(_workspacePath, "CaseProbe.txt", "probe");
+        var ignoresCase = File.Exists(Path.Combine(_workspacePath, "caseprobe.txt"));
 
         using var overlay = _factory.Begin();
         var accessor = _factory.Create(_workspace);
@@ -425,15 +485,23 @@ public sealed class OverlayFileAccessorTests : IDisposable
     }
 
     [Fact]
-    public void Overlay_WhenNoDirectoryOnThePathAnswers_ComparesPathsByThePlatformDefault()
+    public void Overlay_WhenTheDirectoryHoldingANameHasNoKnownCaseRule_TreatsNamesDifferingInCaseAsDistinct()
     {
-        var factory = new OverlayFileAccessorFactory(new FileAccessorFactory(), _ => null);
+        var undecidedDirectory = Path.Combine(_workspacePath, "Agent");
+        var factory = new OverlayFileAccessorFactory(new FileAccessorFactory(), directory => string.Equals(directory, undecidedDirectory, StringComparison.OrdinalIgnoreCase) ? null : true);
 
         using var overlay = factory.Begin();
         var accessor = factory.Create(_workspace);
-        Write(accessor, "A.txt", "upper");
+        Write(accessor, "Agent/A.txt", "upper");
+        Write(accessor, "agent/a.txt", "lower");
+        overlay.WriteThrough(_workspace.GetChildDirectoryPath("Agent/Collection"));
+        Write(accessor, "Agent/collection/notes.txt", "held");
 
-        Assert.Equal(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS(), accessor.Exists(new AgentFilePath("a.txt")));
+        Assert.Equal("upper", Read(accessor, "agent/A.txt"));
+        Assert.Equal("lower", Read(accessor, "Agent/a.txt"));
+        Assert.Equal(["Agent/A.txt", "Agent/a.txt", "Agent/collection/notes.txt"], ListPaths(accessor, "Agent", "*"));
+        Assert.False(overlay.IsAtOrUnder(_workspace.GetChildDirectoryPath("Agent/collection"), _workspace.GetChildDirectoryPath("Agent/Collection")));
+        Assert.False(Directory.Exists(undecidedDirectory));
     }
 
     [Fact]
@@ -479,7 +547,7 @@ public sealed class OverlayFileAccessorTests : IDisposable
     [InlineData(new[] { "123", "ÄÖ", "_" }, true, null)]
     public void IgnoresCaseAmong_ReadsTheRuleFromTheFirstNameWithAsciiLetters(string[] entryNames, bool swappedNameExists, bool? expected)
     {
-        Assert.Equal(expected, WorkspaceOverlay.IgnoresCaseAmong(new HashSet<string>(entryNames, StringComparer.Ordinal), _ => swappedNameExists));
+        Assert.Equal(expected, DiskPathComparer.IgnoresCaseAmong(new HashSet<string>(entryNames, StringComparer.Ordinal), _ => swappedNameExists));
     }
 
     [Fact]
@@ -489,10 +557,10 @@ public sealed class OverlayFileAccessorTests : IDisposable
         WriteOnDisk(_testPath, "digits/123", "digits");
         Directory.CreateDirectory(Path.Combine(_testPath, "empty"));
 
-        Assert.Equal(File.Exists(Path.Combine(_testPath, "probe", "caseprobe.txt")), WorkspaceOverlay.DirectoryIgnoresCase(Path.Combine(_testPath, "probe")));
-        Assert.Null(WorkspaceOverlay.DirectoryIgnoresCase(Path.Combine(_testPath, "digits")));
-        Assert.Null(WorkspaceOverlay.DirectoryIgnoresCase(Path.Combine(_testPath, "empty")));
-        Assert.Null(WorkspaceOverlay.DirectoryIgnoresCase(Path.Combine(_testPath, "missing")));
+        Assert.Equal(File.Exists(Path.Combine(_testPath, "probe", "caseprobe.txt")), DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "probe")));
+        Assert.Null(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "digits")));
+        Assert.Null(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "empty")));
+        Assert.Null(DiskPathComparer.DirectoryIgnoresCase(Path.Combine(_testPath, "missing")));
     }
 
     [Fact]
@@ -584,6 +652,25 @@ public sealed class OverlayFileAccessorTests : IDisposable
         Assert.Equal(["collection/notes.txt"], ListPaths(workspace, "collection", "*"));
         Assert.Equal("on-disk", File.ReadAllText(Path.Combine(_workspacePath, "collection", "notes.txt")));
         Assert.False(File.Exists(Path.Combine(_workspacePath, "collection", "added.txt")));
+    }
+
+    [Fact]
+    public void WriteThrough_RefusesHeldDeletesAndMovesDecidedBeforeItBegan()
+    {
+        WriteOnDisk(_workspacePath, "collection/notes.txt", "on-disk");
+        var collectionKey = WorkspaceOverlay.DirectoryKeyOf(Path.Combine(_workspacePath, "collection"));
+
+        using var overlay = _factory.Begin();
+        var workspace = _factory.Create(_workspace);
+        Write(workspace, "held.txt", "held");
+        overlay.WriteThrough(_workspace.GetChildDirectoryPath("collection"));
+
+        Assert.False(overlay.TryHoldDelete(collectionKey + "notes.txt"));
+        Assert.False(overlay.TryHoldDeleteDirectory(collectionKey, out _));
+        Assert.False(overlay.TryMove(Path.GetFullPath(Path.Combine(_workspacePath, "held.txt")), collectionKey + "moved.txt"));
+        Assert.Equal("on-disk", Read(workspace, "collection/notes.txt"));
+        Assert.Equal(["collection/notes.txt"], ListPaths(workspace, "collection", "*"));
+        Assert.Equal("held", Read(workspace, "held.txt"));
     }
 
     [Fact]

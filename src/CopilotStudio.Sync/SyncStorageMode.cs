@@ -18,7 +18,7 @@ public enum SyncStorageMode
     InMemory = 1,
 
     /// <summary>
-    /// Workspaces on disk, with writes held in memory while an overlay is active.
+    /// Workspaces on disk, with writes held in memory while an overlay is active, on .NET 10 or later.
     /// </summary>
     Overlay = 2,
 }
