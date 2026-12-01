@@ -53,7 +53,7 @@ public interface ICustomConnectorOperations
     /// <summary>Creates or updates a custom connector and returns the copy the environment stored.</summary>
     /// <param name="connector">The custom connector metadata to save.</param>
     /// <param name="exists">True to update the existing connector; false to create it.</param>
-    /// <param name="expectedVersion">When set, an update is refused if the stored connector no longer has this version or the version can't be checked.</param>
+    /// <param name="expectedVersion">When set, an update is refused if a read just before it finds another version or cannot read the version; a change landing between that read and the update is not detected, because Dataverse refuses conditional connector updates.</param>
     /// <param name="cancellationToken">Cancels the write.</param>
     Task<CustomConnectorMetadata> SaveConnectorAsync(CustomConnectorMetadata connector, bool exists, long? expectedVersion, CancellationToken cancellationToken);
 }

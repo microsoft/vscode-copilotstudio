@@ -1,8 +1,6 @@
 // Copyright (C) Microsoft Corporation. All rights reserved.
 
-using Microsoft.Agents.Platform.Content.Abstractions;
 using Microsoft.CopilotStudio.Sync.Dataverse;
-using Moq;
 using System.Net;
 using System.Text;
 using Xunit;
@@ -94,14 +92,7 @@ public class WorkflowResponseIdentityTests
         Content = new StringContent(body, Encoding.UTF8, "application/json"),
     };
 
-    private static SyncDataverseClient CreateClient(Func<HttpRequestMessage, HttpResponseMessage> handler)
-    {
-        var accessor = new Mock<IDataverseHttpClientAccessor>();
-        accessor.Setup(a => a.CreateClient()).Returns(new HttpClient(new StubHandler(handler)));
-        var client = new SyncDataverseClient(accessor.Object);
-        client.SetDataverseUrl("https://test.crm.dynamics.com");
-        return client;
-    }
+    private static SyncDataverseClient CreateClient(Func<HttpRequestMessage, HttpResponseMessage> handler) => DataverseTestClient.Create(new StubHandler(handler));
 
     private sealed class StubHandler : HttpMessageHandler
     {

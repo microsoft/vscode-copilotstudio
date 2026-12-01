@@ -1,6 +1,5 @@
 // Copyright (C) Microsoft Corporation. All rights reserved.
 
-using Microsoft.Agents.Platform.Content.Abstractions;
 using Microsoft.CopilotStudio.Sync.Dataverse;
 using Moq;
 using System.Net;
@@ -51,13 +50,8 @@ public class StandaloneWorkflowDataverseTests
     private static (SyncDataverseClient Client, RecordingHandler Handler) Create(Func<HttpRequestMessage, HttpResponseMessage> respond)
     {
         var handler = new RecordingHandler(respond);
-        var accessor = new Mock<IDataverseHttpClientAccessor>();
-        accessor.Setup(a => a.CreateClient()).Returns(new HttpClient(handler));
 
-        var client = new SyncDataverseClient(accessor.Object, "CopilotStudio.Sync", new DataverseRetryPolicy { Delay = (_, _) => Task.CompletedTask });
-        client.SetDataverseUrl(DataverseUrl);
-
-        return (client, handler);
+        return (DataverseTestClient.Create(handler, DataverseUrl), handler);
     }
 
     [Fact]
@@ -589,78 +583,65 @@ public class StandaloneWorkflowDataverseTests
         Assert.Equal(9, stored.VersionNumber);
     }
 
-    [Fact]
-    public async Task SaveConnectorAsync_ConnectorTableChecksVersions_SendsIfMatchAndReadsTheTableMetadataOnce()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SaveConnectorAsync_ExpectedVersion_ChecksTheStoredVersionAndUpdatesWithoutIfMatchEachTime(bool withIcon)
     {
-        var connectorId = Guid.NewGuid();
-        var (client, handler, ifMatches) = CreateConnectorStore(connectorId, () => Json("{\"IsOptimisticConcurrencyEnabled\":true}"), storedVersion: 7);
+        var table = new DataverseConnectorTable();
+        var client = table.CreateClient();
+        var connector = new CustomConnectorMetadata { ConnectorId = Guid.NewGuid(), Name = "shared_contoso", OpenApiDefinition = "{\"swagger\":\"2.0\"}", PolicyTemplateInstances = "[]", IconBlobBase64 = withIcon ? Convert.ToBase64String(new byte[] { 0x89, 0x50, 0x4E, 0x47 }) : null };
+        var version = table.Seed(connector);
 
-        await client.SaveConnectorAsync(new CustomConnectorMetadata { ConnectorId = connectorId, Name = "shared_contoso" }, exists: true, expectedVersion: 7, CancellationToken.None);
-        await client.SaveConnectorAsync(new CustomConnectorMetadata { ConnectorId = connectorId, Name = "shared_contoso" }, exists: true, expectedVersion: 7, CancellationToken.None);
+        connector.OpenApiDefinition = "{\"swagger\":\"2.0\",\"host\":\"first.example.com\"}";
+        var first = await client.SaveConnectorAsync(connector, exists: true, expectedVersion: version, CancellationToken.None);
+        connector.OpenApiDefinition = "{\"swagger\":\"2.0\",\"host\":\"second.example.com\"}";
+        var second = await client.SaveConnectorAsync(connector, exists: true, expectedVersion: first.VersionNumber, CancellationToken.None);
 
-        Assert.Equal(new[] { "W/\"7\"", "W/\"7\"" }, ifMatches);
-        var metadataRequest = Assert.Single(handler.Exchanges, exchange => exchange.Method == HttpMethod.Get);
-        Assert.Equal($"{DataverseUrl}/api/data/v9.2/EntityDefinitions(LogicalName='connector')?$select=IsOptimisticConcurrencyEnabled", Uri.UnescapeDataString(metadataRequest.Url));
+        Assert.Equal(new[] { "GET", "PATCH", "GET", "PATCH" }, table.Requests.Select(request => request.Method.Method));
+        Assert.All(table.Requests, request => Assert.Null(request.IfMatch));
+        Assert.All(table.Requests.Where(request => request.Method.Method == "PATCH"), request => Assert.Equal(connector.IconBlobBase64, request.Body?["iconblob"]?.GetValue<string>()));
+        Assert.Equal(connector.OpenApiDefinition, table.Stored(connector.ConnectorId).OpenApiDefinition);
+        Assert.True(first.VersionNumber > version);
+        Assert.True(second.VersionNumber > first.VersionNumber);
     }
 
     [Fact]
-    public async Task SaveConnectorAsync_ConnectorTableDoesNotCheckVersions_ReadsTheStoredVersionBeforeEachUpdate()
+    public async Task SaveConnectorAsync_StoredVersionMoved_RefusesWithoutSendingTheUpdate()
     {
-        var connectorId = Guid.NewGuid();
-        var (client, handler, ifMatches) = CreateConnectorStore(connectorId, () => Json("{\"IsOptimisticConcurrencyEnabled\":false}"), storedVersion: 7);
+        var table = new DataverseConnectorTable();
+        var connector = new CustomConnectorMetadata { ConnectorId = Guid.NewGuid(), Name = "shared_contoso", OpenApiDefinition = "{\"swagger\":\"2.0\"}" };
+        var version = table.Seed(connector);
 
-        await client.SaveConnectorAsync(new CustomConnectorMetadata { ConnectorId = connectorId, Name = "shared_contoso" }, exists: true, expectedVersion: 7, CancellationToken.None);
-        await client.SaveConnectorAsync(new CustomConnectorMetadata { ConnectorId = connectorId, Name = "shared_contoso" }, exists: true, expectedVersion: 7, CancellationToken.None);
-
-        Assert.Equal(new[] { string.Empty, string.Empty }, ifMatches);
-        Assert.Single(handler.Exchanges, exchange => exchange.Url.Contains("EntityDefinitions", StringComparison.Ordinal));
-        Assert.Equal(new[] { "GET", "PATCH", "GET", "PATCH" }, handler.Exchanges.Where(exchange => !exchange.Url.Contains("EntityDefinitions", StringComparison.Ordinal)).Select(exchange => exchange.Method.Method));
-    }
-
-    [Fact]
-    public async Task SaveConnectorAsync_StoredVersionMovedWhereTheConnectorTableDoesNotCheckVersions_RefusesTheUpdate()
-    {
-        var connectorId = Guid.NewGuid();
-        var (client, _, ifMatches) = CreateConnectorStore(connectorId, () => Json("{\"IsOptimisticConcurrencyEnabled\":false}"), storedVersion: 8);
-
-        var exception = await Assert.ThrowsAsync<DataverseRequestException>(() => client.SaveConnectorAsync(new CustomConnectorMetadata { ConnectorId = connectorId, Name = "shared_contoso" }, exists: true, expectedVersion: 7, CancellationToken.None));
+        var exception = await Assert.ThrowsAsync<DataverseRequestException>(() => table.CreateClient().SaveConnectorAsync(connector, exists: true, expectedVersion: version - 1, CancellationToken.None));
 
         Assert.Equal(HttpStatusCode.PreconditionFailed, exception.StatusCode);
-        Assert.Empty(ifMatches);
+        Assert.Equal(new[] { "GET" }, table.Requests.Select(request => request.Method.Method));
     }
 
     [Fact]
-    public async Task SaveConnectorAsync_ConnectorTableMetadataUnreadable_RefusesTheUpdateAndAsksAgainNextTime()
+    public async Task SaveConnectorAsync_TheCloudChangesAfterTheVersionCheck_SavesOverTheChange()
     {
-        var connectorId = Guid.NewGuid();
-        var (client, handler, ifMatches) = CreateConnectorStore(connectorId, () => Failure(HttpStatusCode.Forbidden, "{\"error\":{\"code\":\"0x80040220\",\"message\":\"Principal user is missing prvReadEntity privilege.\"}}"), storedVersion: 7);
+        var table = new DataverseConnectorTable();
+        var connector = new CustomConnectorMetadata { ConnectorId = Guid.NewGuid(), Name = "shared_contoso", OpenApiDefinition = "{\"swagger\":\"2.0\"}" };
+        var version = table.Seed(connector);
+        table.AfterQuery = () => table.Seed(new CustomConnectorMetadata { ConnectorId = connector.ConnectorId, Name = "shared_contoso", OpenApiDefinition = "{\"swagger\":\"2.0\",\"host\":\"portal.example.com\"}" });
+        connector.OpenApiDefinition = "{\"swagger\":\"2.0\",\"host\":\"local.example.com\"}";
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => client.SaveConnectorAsync(new CustomConnectorMetadata { ConnectorId = connectorId, Name = "shared_contoso" }, exists: true, expectedVersion: 7, CancellationToken.None));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => client.SaveConnectorAsync(new CustomConnectorMetadata { ConnectorId = connectorId, Name = "shared_contoso" }, exists: true, expectedVersion: 7, CancellationToken.None));
+        await table.CreateClient().SaveConnectorAsync(connector, exists: true, expectedVersion: version, CancellationToken.None);
 
-        Assert.Empty(ifMatches);
-        Assert.Equal(2, handler.Exchanges.Count(exchange => exchange.Url.Contains("EntityDefinitions", StringComparison.Ordinal)));
+        Assert.Equal(connector.OpenApiDefinition, table.Stored(connector.ConnectorId).OpenApiDefinition);
     }
 
-    private static (SyncDataverseClient Client, RecordingHandler Handler, List<string> IfMatches) CreateConnectorStore(Guid connectorId, Func<HttpResponseMessage> tableMetadata, long storedVersion)
+    [Fact]
+    public async Task SaveConnectorAsync_StoredVersionUnreadable_RefusesWithoutSendingTheUpdate()
     {
-        var ifMatches = new List<string>();
-        var (client, handler) = Create(request =>
-        {
-            if ((request.RequestUri ?? throw new Xunit.Sdk.XunitException("Expected a non-null test value.")).ToString().Contains("EntityDefinitions", StringComparison.Ordinal))
-            {
-                return tableMetadata();
-            }
+        var (client, handler) = Create(_ => Failure(HttpStatusCode.Forbidden, "{\"error\":{\"code\":\"0x80040220\",\"message\":\"Principal user is missing prvReadconnector privilege.\"}}"));
 
-            if (request.Method == HttpMethod.Get)
-            {
-                return Json($"{{\"value\":[{{\"connectorid\":\"{connectorId}\",\"versionnumber\":{storedVersion}}}]}}");
-            }
+        var exception = await Assert.ThrowsAsync<DataverseRequestException>(() => client.SaveConnectorAsync(new CustomConnectorMetadata { ConnectorId = Guid.NewGuid(), Name = "shared_contoso" }, exists: true, expectedVersion: 7, CancellationToken.None));
 
-            ifMatches.Add(request.Headers.IfMatch.ToString());
-            return Json($"{{\"connectorid\":\"{connectorId}\",\"versionnumber\":{storedVersion}}}");
-        });
-        return (client, handler, ifMatches);
+        Assert.Equal(HttpStatusCode.Forbidden, exception.StatusCode);
+        Assert.Equal(HttpMethod.Get, Assert.Single(handler.Exchanges).Method);
     }
 
     [Theory]

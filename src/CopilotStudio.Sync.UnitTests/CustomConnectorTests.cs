@@ -223,6 +223,30 @@ namespace Microsoft.CopilotStudio.Sync.UnitTests
         }
 
         [Fact]
+        public async Task PushCustomConnectorsAsync_SaveFailedOnThePreviousPush_SavesTheConnectorOnTheNextPush()
+        {
+            var (synchronizer, files, workspace) = CreateAgentWorkspace();
+            var connectorId = Guid.NewGuid();
+            await WriteConnectorAsync(files, "Contoso", connectorId);
+            var attempts = 0;
+            var dataverse = CreateStoringDataverse(_ =>
+            {
+                if (++attempts == 1)
+                {
+                    throw new InvalidOperationException("The service is unavailable.");
+                }
+            });
+
+            var failed = await synchronizer.PushCustomConnectorsAsync(workspace, dataverse.Object, CancellationToken.None);
+            var retried = await synchronizer.PushCustomConnectorsAsync(workspace, dataverse.Object, CancellationToken.None);
+
+            Assert.Equal($"Mcs.Connector.{connectorId}", Assert.Single(failed.Failed).SchemaName);
+            Assert.Equal($"Mcs.Connector.{connectorId}", Assert.Single(retried.Created).SchemaName);
+            Assert.Empty(retried.Failed);
+            Assert.Equal(2, attempts);
+        }
+
+        [Fact]
         public async Task PushCustomConnectorsAsync_EditedLocallyAndInTheCloud_KeepsBothCopiesAndReportsTheConflict()
         {
             var (synchronizer, files, workspace, connectorId, dataverse) = await EditLocallyAndInTheCloudAsync();

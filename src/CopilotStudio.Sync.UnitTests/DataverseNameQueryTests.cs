@@ -1,8 +1,6 @@
 // Copyright (C) Microsoft Corporation. All rights reserved.
 
-using Microsoft.Agents.Platform.Content.Abstractions;
 using Microsoft.CopilotStudio.Sync.Dataverse;
-using Moq;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -146,14 +144,7 @@ public class DataverseNameQueryTests
         Assert.StartsWith($"/api/data/v9.2/bots({agentId})?$select=botid,name,iconbase64,ismanaged&", Assert.Single(requests), StringComparison.Ordinal);
     }
 
-    private static SyncDataverseClient CreateClient(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond)
-    {
-        var accessor = new Mock<IDataverseHttpClientAccessor>();
-        accessor.Setup(a => a.CreateClient()).Returns(new HttpClient(new StubHandler(respond)));
-        var client = new SyncDataverseClient(accessor.Object);
-        client.SetDataverseUrl("https://test.crm.dynamics.com");
-        return client;
-    }
+    private static SyncDataverseClient CreateClient(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) => DataverseTestClient.Create(new StubHandler(respond));
 
     private sealed class StubHandler : HttpMessageHandler
     {

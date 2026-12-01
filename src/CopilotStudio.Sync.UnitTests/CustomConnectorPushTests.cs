@@ -80,7 +80,7 @@ public class CustomConnectorPushTests : IDisposable
     private static CustomConnectorMetadata Clone(CustomConnectorMetadata connector) =>
         (JsonSerializer.Deserialize<CustomConnectorMetadata>(JsonSerializer.Serialize(connector)) ?? throw new Xunit.Sdk.XunitException("Expected a non-null test value."));
 
-    private void WriteConnectorFiles(string openApiJson)
+    private void WriteConnectorFiles(string openApiJson, byte[]? icon = null)
     {
         var metadata =
             "{" +
@@ -89,11 +89,17 @@ public class CustomConnectorPushTests : IDisposable
             "\"displayname\":\"My Connector\"," +
             "\"connectorinternalid\":\"shared_myconnector-5f1234567890abcdef\"," +
             "\"openapidefinition\":\"connectors/MyConnector-" + _connectorId.ToString("D") + "/openapidefinition.json\"," +
+            (icon is null ? string.Empty : "\"iconblob\":\"connectors/MyConnector-" + _connectorId.ToString("D") + "/iconblob.png\",") +
             "\"connectortype\":0" +
             "}";
 
         File.WriteAllText(Path.Combine(_connectorFolder, "metadata.yml"), metadata);
         WriteOpenApiDefinition(openApiJson);
+
+        if (icon is not null)
+        {
+            File.WriteAllBytes(Path.Combine(_connectorFolder, "iconblob.png"), icon);
+        }
     }
 
     private void WriteOpenApiDefinition(string openApiJson) =>
@@ -273,6 +279,32 @@ public class CustomConnectorPushTests : IDisposable
 
         Assert.Equal($"Mcs.Connector.{_connectorId}", Assert.Single(result.Updated).SchemaName);
         dataverse.As<ICustomConnectorOperations>().Verify(c => c.SaveConnectorAsync(It.Is<CustomConnectorMetadata>(connector => connector.OpenApiDefinition != null && connector.OpenApiDefinition.Contains("local.example.com")), true, 7, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PushCustomConnectorsAsync_LocalEditOfAConnectorWithAnIcon_UpdatesItThroughDataverse(bool overwriteRemoteChanges)
+    {
+        var synchronizer = CreateSynchronizer();
+        var icon = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        WriteConnectorFiles("{\"swagger\":\"2.0\"}", icon);
+        var table = new DataverseConnectorTable();
+        var dataverse = table.CreateClient();
+        await synchronizer.PushCustomConnectorsAsync(_workspace, dataverse, CancellationToken.None);
+        var createdVersion = table.Stored(_connectorId).VersionNumber;
+        WriteOpenApiDefinition("{\"swagger\":\"2.0\",\"host\":\"local.example.com\"}");
+
+        var result = await synchronizer.PushCustomConnectorsAsync(_workspace, dataverse, CancellationToken.None, overwriteRemoteChanges);
+
+        Assert.Empty(result.FailureReasons);
+        Assert.Equal($"Mcs.Connector.{_connectorId}", Assert.Single(result.Updated).SchemaName);
+        var stored = table.Stored(_connectorId);
+        Assert.Contains("local.example.com", stored.OpenApiDefinition ?? string.Empty, StringComparison.Ordinal);
+        Assert.Equal(Convert.ToBase64String(icon), stored.IconBlobBase64);
+        Assert.True(stored.VersionNumber > createdVersion);
+        Assert.All(table.Requests, request => Assert.Null(request.IfMatch));
+        Assert.Empty(await LocalConnectorChangesAsync(synchronizer));
     }
 
     [Fact]
