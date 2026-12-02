@@ -30,9 +30,15 @@ public class LegacyOrUnknownComponentSyncTests
     private const string FutureActionSetting = "futureSetting: keep-me";
     private const string TopicWithFutureActionText = ReadableTopicText + "    - kind: FutureAction\n      id: futureAction\n      " + FutureActionSetting + "\n";
     private const string FutureTopicSchemaName = AgentSchemaName + ".topic.WithFutureAction";
-    private const string ConnectedAgentToolSchemaName = AgentSchemaName + ".tool.connected-agent.Helper";
+    private const string HelperToolName = "Helper";
+    private const string ConnectedAgentToolSchemaName = AgentSchemaName + ".tool.connected-agent." + HelperToolName;
     private const string RealToolSchemaName = AgentSchemaName + ".tool.connected-agent.Real";
     private const string ConnectedAgentToolText = "kind: ConnectedAgentTool\nhistoryType:\n  kind: ConversationHistory\nbotSchemaName: cr123_helper\n";
+    private const string ExpensesSkillName = "Expenses";
+    private const string ExpensesSkillSchemaName = AgentSchemaName + ".skill.Expenses_x9Z";
+    private const string ExpensesSkillText = "kind: InlineAgentSkill\ncontent: Submit receipts within 30 days.\n";
+    private const string TypedKnowledgeFileText = "mcs.metadata:\n  componentName: Foo\nkind: FileAttachmentComponentMetadata\n";
+    private const string ParentFolderSchemaName = AgentSchemaName + ".knowledge.Foo";
     private const string UnreadableRecordText = "{\"truncated";
 
     private static readonly BotComponentReusePolicy[] ReusePolicies = [BotComponentReusePolicy.Public, BotComponentReusePolicy.None];
@@ -56,6 +62,12 @@ public class LegacyOrUnknownComponentSyncTests
     {
         Denied,
         TimedOut,
+    }
+
+    public enum StaleLayout
+    {
+        ToolFile,
+        SkillFolder,
     }
 
     public static IEnumerable<object[]> KindsPoliciesAndShapes => from kind in Enum.GetValues<UnreadableComponent>() from reusePolicy in ReusePolicies from isCliAgent in new[] { false, true } select new object[] { kind, reusePolicy, isCliAgent };
@@ -229,7 +241,7 @@ public class LegacyOrUnknownComponentSyncTests
         ReadOnlyComponentRecord.Write(fileAccessor, new BotDefinition().WithComponents(new BotComponentBase[] { CreateLegacyComponent(LegacySchemaName, BotComponentReusePolicy.None) }));
         var previousRecord = ReadText(fileAccessor, ReadOnlyComponentRecord.RecordPath);
 
-        Assert.Throws<IOException>(() => ReadOnlyComponentRecord.Write(new ReplaceFailingFileAccessor(fileAccessor), new BotDefinition().WithComponents(new BotComponentBase[] { CreateLegacyComponent(InsertedLegacySchemaName, BotComponentReusePolicy.None) })));
+        Assert.Throws<IOException>(() => ReadOnlyComponentRecord.Write(new FailingFileAccessor(fileAccessor, failsReplace: true), new BotDefinition().WithComponents(new BotComponentBase[] { CreateLegacyComponent(InsertedLegacySchemaName, BotComponentReusePolicy.None) })));
 
         Assert.Equal(previousRecord, ReadText(fileAccessor, ReadOnlyComponentRecord.RecordPath));
     }
@@ -329,42 +341,86 @@ public class LegacyOrUnknownComponentSyncTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LocalFileWhoseUnreadableCloudCopyIsDeletedInTheCloud_IsDeletedAndNeverRecreated(bool isCliAgent)
+    [InlineData(StaleLayout.ToolFile, false)]
+    [InlineData(StaleLayout.ToolFile, true)]
+    [InlineData(StaleLayout.SkillFolder, true)]
+    public async Task LocalFilesWhoseUnreadableCloudCopyIsDeletedInTheCloud_AreDeletedAndNeverRecreated(StaleLayout layout, bool isCliAgent)
     {
-        var tool = CreateDialogComponent(ConnectedAgentToolSchemaName, ConnectedAgentToolText);
+        var (component, componentName) = layout == StaleLayout.ToolFile ? (CreateDialogComponent(ConnectedAgentToolSchemaName, ConnectedAgentToolText), HelperToolName) : (CreateExpensesSkill(), ExpensesSkillName);
         var dataverse = CreateDataverse().Dataverse;
-        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateAgentEntity(isCliAgent), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), tool });
-        var toolPath = Assert.Single(GetWorkspaceFiles(fileAccessor), file => file.Value.Contains("kind: ConnectedAgentTool", StringComparison.Ordinal)).Key;
-        var unreadableTool = CreateUnreadableCopy(tool);
-        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(unreadableTool) }));
+        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateAgentEntity(isCliAgent), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), component });
+        var componentPaths = GetWorkspaceFiles(fileAccessor).Keys.Where(path => path.Contains(componentName, StringComparison.Ordinal)).ToHashSet();
+        var unreadableCopy = CreateUnreadableCopy(component);
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(unreadableCopy) }));
         var filesBeforeTheDelete = GetWorkspaceFiles(fileAccessor);
-        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-3", new[] { new BotComponentDelete(unreadableTool.Id, unreadableTool.Version) }));
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-3", new[] { new BotComponentDelete(unreadableCopy.Id, unreadableCopy.Version) }));
         var saves = CaptureSaves(island);
 
         await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
 
-        Assert.Contains(toolPath, filesBeforeTheDelete.Keys);
-        Assert.Equal(filesBeforeTheDelete.Where(file => file.Key != toolPath).ToDictionary(file => file.Key, file => file.Value), GetWorkspaceFiles(fileAccessor));
+        Assert.NotEmpty(componentPaths);
+        Assert.Subset(filesBeforeTheDelete.Keys.ToHashSet(), componentPaths);
+        Assert.Equal(filesBeforeTheDelete.Where(file => !componentPaths.Contains(file.Key)).ToDictionary(file => file.Key, file => file.Value), GetWorkspaceFiles(fileAccessor));
         Assert.Empty(saves.SelectMany(save => save.BotComponentChanges));
     }
 
     [Fact]
-    public async Task FileThatNamesItsOwnSchema_IsNeverTakenForTheUnreadableComponentItsFileNameSuggests()
+    public async Task Push_WhenTheFilesOfAReadOnlyComponentItDeletesCannotBeRemoved_KeepsTheComponentCachedSoTheyAreNeverPushed()
+    {
+        var skill = CreateExpensesSkill();
+        var unreadableSkill = CreateUnreadableCopy(skill);
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateAgentEntity(isCliAgent: true), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), skill });
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(unreadableSkill) }));
+        ReplaceText(fileAccessor, FindTopicPath(fileAccessor), "Topic.unused", "Topic.edited");
+        CaptureSaves(island, save => CreateChangeSet("token-3", ConfirmComponentChanges(save).Append(new BotComponentDelete(unreadableSkill.Id, unreadableSkill.Version))));
+        var failingSynchronizer = CreateSynchronizer(island, new FailingFileAccessor(fileAccessor, failsDirectoryDeletes: true));
+        await Assert.ThrowsAsync<IOException>(async () => await PushAsync(failingSynchronizer, workspace, dataverse, await failingSynchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None)));
+        var stillCached = ReadCache(fileAccessor).Components.Any(component => component.Id == unreadableSkill.Id);
+        var saves = CaptureSaves(island);
+
+        await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
+
+        Assert.True(stillCached);
+        Assert.True(fileAccessor.Exists(SkillLayout.GetAnchorPath(ExpensesSkillName)));
+        Assert.DoesNotContain(saves.SelectMany(save => save.BotComponentChanges), change => change is BotComponentInsert);
+    }
+
+    [Theory]
+    [InlineData(TypedKnowledgeFileText)]
+    [InlineData(FutureFileText)]
+    public async Task FileInANestedFolder_IsNeverTakenForTheUnreadableComponentItsParentFolderSuggests(string fileText)
+    {
+        var progress = new List<string>();
+        var unrelated = CreateDialogComponent(ParentFolderSchemaName, FutureFileText);
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateBotEntity(), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), unrelated }, new TestSyncProgress(progress));
+        var path = new AgentFilePath("knowledge/files/Foo.mcs.yml");
+        WriteText(fileAccessor, path, fileText);
+
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentDelete(unrelated.Id, unrelated.Version) }));
+
+        Assert.Equal(fileText, ReadText(fileAccessor, path));
+        Assert.DoesNotContain(CacheOnlyComponents.DescribeReadOnlyFile(path.ToString()), progress);
+    }
+
+    [Theory]
+    [InlineData("mcs.metadata:\n  schemaName: " + RealToolSchemaName + "\n" + ConnectedAgentToolText, RealToolSchemaName)]
+    [InlineData(ConnectedAgentToolText, AgentSchemaName + ".tool.connected-agent.FutureThing")]
+    public async Task FileWhoseOwnSchemaIsKnown_IsNeverTakenForTheUnreadableComponentItsFileNameSuggests(string fileText, string expectedSchemaName)
     {
         var unreadable = CreateDialogComponent(FutureToolSchemaName, FutureFileText);
         var dataverse = CreateDataverse().Dataverse;
         var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateAgentEntity(isCliAgent: true), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), unreadable });
         var path = new AgentFilePath("capabilities/tools/FutureThing.mcs.yml");
-        WriteText(fileAccessor, path, "mcs.metadata:\n  schemaName: " + RealToolSchemaName + "\n" + ConnectedAgentToolText);
+        WriteText(fileAccessor, path, fileText);
         await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentDelete(unreadable.Id, unreadable.Version) }));
         var saves = CaptureSaves(island);
 
         await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
 
         Assert.True(fileAccessor.Exists(path));
-        Assert.Equal(RealToolSchemaName, Assert.IsType<BotComponentInsert>(Assert.Single(Assert.Single(saves).BotComponentChanges)).Component?.SchemaNameString);
+        Assert.Equal(expectedSchemaName, Assert.IsType<BotComponentInsert>(Assert.Single(Assert.Single(saves).BotComponentChanges)).Component?.SchemaNameString);
     }
 
     [Theory]
@@ -628,12 +684,14 @@ public class LegacyOrUnknownComponentSyncTests
 
     private static bool IsReadOnlySummary(string message) => message.StartsWith(ReadOnlyComponents.SummaryPrefix, StringComparison.Ordinal);
 
-    private static BotComponentBase CreateDialogComponent(string schemaName, string dialogText, BotComponentReusePolicy reusePolicy = BotComponentReusePolicy.None)
+    private static BotComponentBase CreateDialogComponent(string schemaName, string dialogText, BotComponentReusePolicy reusePolicy = BotComponentReusePolicy.None, string? displayName = null)
     {
         using var yamlPassThroughScope = YamlSerializationContext.UseYamlPassThroughSerializationContext();
-        var component = JsonSerializer.Deserialize<BotComponentBase>(new JsonObject { ["$kind"] = "DialogComponent", ["id"] = Guid.NewGuid().ToString(), ["version"] = 1, ["schemaName"] = schemaName, ["displayName"] = schemaName.Split('.').Last(), ["dialog"] = dialogText }.ToJsonString(), ElementSerializer.CreateOptions()) ?? throw new Xunit.Sdk.XunitException("Expected a component.");
+        var component = JsonSerializer.Deserialize<BotComponentBase>(new JsonObject { ["$kind"] = "DialogComponent", ["id"] = Guid.NewGuid().ToString(), ["version"] = 1, ["schemaName"] = schemaName, ["displayName"] = displayName ?? schemaName.Split('.').Last(), ["dialog"] = dialogText }.ToJsonString(), ElementSerializer.CreateOptions()) ?? throw new Xunit.Sdk.XunitException("Expected a component.");
         return component.WithShareContext(new ContentShareContext.Builder { ReusePolicy = reusePolicy }.Build());
     }
+
+    private static BotComponentBase CreateExpensesSkill() => CreateDialogComponent(ExpensesSkillSchemaName, ExpensesSkillText, displayName: ExpensesSkillName);
 
     private static LegacyOrUnknownComponent CreateUnreadableCopy(BotComponentBase component)
         => new LegacyOrUnknownComponent.Builder
@@ -682,7 +740,20 @@ public class LegacyOrUnknownComponentSyncTests
     private static IEnumerable<string> ReadRecordedComponentIds(InMemoryFileAccessor fileAccessor)
         => Assert.IsType<JsonObject>(JsonNode.Parse(ReadText(fileAccessor, ReadOnlyComponentRecord.RecordPath))).Select(property => property.Key);
 
-    private sealed class ReplaceFailingFileAccessor(IFileAccessor inner) : IFileAccessor
+    private static WorkspaceSynchronizer CreateSynchronizer(Mock<IIslandControlPlaneService> island, IFileAccessor fileAccessor) => new(new SyncMcsFileParser(LspProjectorService.Instance), new SingleFileAccessorFactory(fileAccessor), island.Object, new TestSyncProgress(new List<string>()), new LspComponentPathResolver());
+
+    private sealed class SingleFileAccessorFactory(IFileAccessor fileAccessor) : IFileAccessorFactory
+    {
+        public bool IsMemoryBacked => false;
+
+        public IFileAccessor Create(DirectoryPath root) => fileAccessor;
+
+        public void Release(DirectoryPath root)
+        {
+        }
+    }
+
+    private sealed class FailingFileAccessor(IFileAccessor inner, bool failsReplace = false, bool failsDirectoryDeletes = false) : IFileAccessor
     {
         public bool Exists(AgentFilePath path) => inner.Exists(path);
 
@@ -694,9 +765,25 @@ public class LegacyOrUnknownComponentSyncTests
 
         public void Delete(AgentFilePath path) => inner.Delete(path);
 
-        public void DeleteDirectory(AgentFilePath path) => inner.DeleteDirectory(path);
+        public void DeleteDirectory(AgentFilePath path)
+        {
+            if (failsDirectoryDeletes)
+            {
+                throw new IOException($"Couldn't delete {path}.");
+            }
 
-        public void Replace(AgentFilePath sourcePath, AgentFilePath targetPath) => throw new IOException($"Couldn't replace {targetPath}.");
+            inner.DeleteDirectory(path);
+        }
+
+        public void Replace(AgentFilePath sourcePath, AgentFilePath targetPath)
+        {
+            if (failsReplace)
+            {
+                throw new IOException($"Couldn't replace {targetPath}.");
+            }
+
+            inner.Replace(sourcePath, targetPath);
+        }
 
         public IEnumerable<AgentFilePath> ListFiles(string? relativeFolder = null, string filePattern = "*.*") => inner.ListFiles(relativeFolder, filePattern);
     }

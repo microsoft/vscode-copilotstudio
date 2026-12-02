@@ -42,6 +42,10 @@ internal static class CacheOnlyComponents
         }
 
         yield return McsFileParserCore.DeriveSchemaName(LspProjectorService.Instance, fileModel, relativePath, new ProjectionContext(botName), shape);
+        if (fileModel is not IUnknownBotElement)
+        {
+            yield break;
+        }
 
         foreach (var component in cloudCache.Components.Where(component => IsReadableRow(component) && component.RootElement is IUnknownBotElement && IsProjectedAt(component, cloudCache, pathResolver, relativePath)))
         {
@@ -49,9 +53,12 @@ internal static class CacheOnlyComponents
         }
 
         var pathWithoutExtension = relativePath.RemoveExtension().ToString();
-        foreach (var elementType in LspProjection.FolderToElementTypes.Where(entry => entry.Key.EndsWith("/", StringComparison.Ordinal) && pathWithoutExtension.StartsWith(entry.Key, StringComparison.OrdinalIgnoreCase)).SelectMany(entry => entry.Value))
+        if (LspProjection.FolderToElementTypes.TryGetValue(pathWithoutExtension.Substring(0, pathWithoutExtension.LastIndexOf('/') + 1), out var parentFolderElementTypes))
         {
-            yield return LspProjection.GetSchemaName(pathWithoutExtension, botName, elementType, shape);
+            foreach (var elementType in parentFolderElementTypes)
+            {
+                yield return LspProjection.GetSchemaName(pathWithoutExtension, botName, elementType, shape);
+            }
         }
     }
 

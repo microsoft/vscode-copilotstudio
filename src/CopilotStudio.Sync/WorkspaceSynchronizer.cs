@@ -4619,8 +4619,9 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
     {
         var fileAccessor = this.OpenWorkspace(workspaceFolder);
         var cachedSnapshot = ReadCloudCacheSnapshot(fileAccessor);
-        var (definition, deletedComponents) = UpdateCloudCache(fileAccessor, changeset, cloudFlowMetadata, aiPrompts, agentId, preserveExistingAIModelDefinitions: true, cachedSnapshot: cachedSnapshot);
+        var (definition, deletedComponents) = BuildUpdatedCloudCache(fileAccessor, changeset, cloudFlowMetadata, aiPrompts, agentId, preserveExistingAIModelDefinitions: true, cachedSnapshot: cachedSnapshot);
         await UpdateWorkspaceDirectoryAsync(fileAccessor, workspaceFolder, changeset, definition, deletedComponents, dataverseClient, cancellationToken, previousCloudSnapshot: cachedSnapshot).ConfigureAwait(false);
+        WriteCloudCache(fileAccessor, definition);
         ReadOnlyComponentRecord.Merge(fileAccessor, definition);
         await WriteChangeTokenAsync(fileAccessor, changeset, cancellationToken).ConfigureAwait(false);
         return definition;
@@ -5119,9 +5120,15 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
             return;
         }
 
-        var deletedReadOnlyDefinition = definition.WithComponents(deletedReadOnlyComponents);
+        var claimedPaths = GetClaimedComponentPaths(fileAccessor, definition);
         var botName = GetSchemaName(definition);
-        foreach (var file in ListUnclaimedComponentFiles(fileAccessor, definition, isCliAgent).ToList())
+        if (isCliAgent)
+        {
+            DeleteSkillFoldersOfDeletedComponents(fileAccessor, deletedReadOnlyComponents, claimedPaths, botName);
+        }
+
+        var deletedReadOnlyDefinition = definition.WithComponents(deletedReadOnlyComponents);
+        foreach (var file in ListUnclaimedComponentFiles(fileAccessor, claimedPaths, isCliAgent).ToList())
         {
             BotElement? element;
             try
@@ -5140,11 +5147,21 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         }
     }
 
-    private IEnumerable<AgentFilePath> ListUnclaimedComponentFiles(IFileAccessor fileAccessor, DefinitionBase definition, bool isCliAgent)
+    private static void DeleteSkillFoldersOfDeletedComponents(IFileAccessor fileAccessor, IReadOnlyList<BotComponentBase> deletedComponents, HashSet<string> claimedPaths, string botName)
     {
-        var claimedPaths = definition.Components.Where(CacheOnlyComponents.HasFileProjection).Select(component => ResolveOnDiskComponentPath(fileAccessor, new AgentFilePath(_pathResolver.GetComponentPath(component, definition)), component, definition).ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return (isCliAgent ? CliComponentFolders.SelectMany(folder => fileAccessor.ListFiles(folder, "*" + McsFileExtension).Where(file => IsDirectMcsComponentFile(file, folder))) : fileAccessor.ListFiles(filePattern: "*" + McsFileExtension)).Where(file => !claimedPaths.Contains(file.ToString()));
+        var deletedSchemaNames = deletedComponents.Select(component => component.SchemaNameString).OfType<string>().Where(schemaName => schemaName.Length > 0).ToHashSet(StringComparer.Ordinal);
+        var unclaimedSkillFolders = SkillLayout.ListSkillFolders(fileAccessor).Where(folder => !claimedPaths.Contains(SkillLayout.GetAnchorPath(folder).ToString()) && !claimedPaths.Contains(SkillLayout.GetLegacyAnchorPath(folder).ToString())).ToList();
+        var linkedSchemaNames = SkillLink.ReadSchemaLinks(fileAccessor, skillFolders: unclaimedSkillFolders);
+        foreach (var folder in unclaimedSkillFolders.Where(folder => deletedSchemaNames.Contains(linkedSchemaNames.TryGetValue(folder, out var linkedSchemaName) ? linkedSchemaName : LspProjection.GetSchemaName(SkillLayout.GetSkillFolderPath(folder), botName, typeof(InlineAgentSkill), AuthoringShape.CliCopilot) ?? string.Empty)))
+        {
+            fileAccessor.Delete(SkillLayout.GetLegacyAnchorPath(folder));
+            fileAccessor.DeleteDirectory(new AgentFilePath(SkillLayout.GetSkillFolderPath(folder)));
+        }
     }
+
+    private HashSet<string> GetClaimedComponentPaths(IFileAccessor fileAccessor, DefinitionBase definition) => definition.Components.Where(CacheOnlyComponents.HasFileProjection).Select(component => ResolveOnDiskComponentPath(fileAccessor, new AgentFilePath(_pathResolver.GetComponentPath(component, definition)), component, definition).ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private static IEnumerable<AgentFilePath> ListUnclaimedComponentFiles(IFileAccessor fileAccessor, HashSet<string> claimedPaths, bool isCliAgent) => (isCliAgent ? CliComponentFolders.SelectMany(folder => fileAccessor.ListFiles(folder, "*" + McsFileExtension).Where(file => IsDirectMcsComponentFile(file, folder))) : fileAccessor.ListFiles(filePattern: "*" + McsFileExtension)).Where(file => !claimedPaths.Contains(file.ToString()));
 
     private static async Task<HashSet<string>> GetManagedEnvironmentVariableNamesAsync(ISyncDataverseClient dataverseClient, IReadOnlyCollection<string> schemaNames, CancellationToken cancellationToken) => new HashSet<string>(schemaNames.Count > 0 && dataverseClient is IEnvironmentVariableOperations environmentVariableOperations ? (await environmentVariableOperations.GetEnvironmentVariableDefinitionsBySchemaNamesAsync(schemaNames, cancellationToken).ConfigureAwait(false)).Where(definition => definition.IsManaged).Select(definition => definition.SchemaName) : Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
 
@@ -9020,7 +9037,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         var projectionContext = new ProjectionContext(GetSchemaName(definition));
         var newComponentFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var file in ListUnclaimedComponentFiles(fileAccessor, definition, isCliAgent: true))
+        foreach (var file in ListUnclaimedComponentFiles(fileAccessor, GetClaimedComponentPaths(fileAccessor, definition), isCliAgent: true))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
