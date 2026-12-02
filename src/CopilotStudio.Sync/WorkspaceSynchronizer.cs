@@ -2295,7 +2295,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         return definition.WithComponents(definition.Components.Concat(newComponents).ToImmutableArray());
     }
 
-    private DefinitionBase DetectNewLocalSkills(IFileAccessor fileAccessor, DefinitionBase definition, DefinitionBase? cloudSnapshot, out List<BotComponentBase> newSkills)
+    private DefinitionBase DetectNewLocalSkills(IFileAccessor fileAccessor, DefinitionBase definition, DefinitionBase cloudSnapshot, out List<BotComponentBase> newSkills)
     {
         newSkills = new List<BotComponentBase>();
         if (definition is not BotDefinition botDefinition || botDefinition.Entity == null || !IsCliAgentEntity(botDefinition.Entity))
@@ -2316,7 +2316,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         }
 
         var changed = false;
-        var components = definition.Components.Select(component =>
+        var components = definition.Components.Where(component => component is not DialogComponent { Dialog: InlineAgentSkill } || !CacheOnlyComponents.HasUnreadableCloudCopy(component, cloudSnapshot)).Select(component =>
         {
             if (component is DialogComponent { Dialog: InlineAgentSkill } skillComponent && skillComponent.Id.Value == Guid.Empty)
             {
@@ -2328,6 +2328,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
 
             return component;
         }).ToList();
+        changed |= components.Count < definition.Components.Length;
 
         var detectFolderOverrides = BuildComponentFolderOverrides(fileAccessor, definition);
         var skillByFolder = new Dictionary<string, BotComponentBase>(StringComparer.OrdinalIgnoreCase);
@@ -2346,21 +2347,14 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
                 continue;
             }
 
-            BotComponentBase? synthesized = null;
-            string? resolvedSchemaName = null;
             var anchorMetadata = SkillLayout.ReadAnchorMetadata(fileAccessor, folderName);
-            if (SkillLink.TryResolveSchemaName(fileAccessor, folderName, anchorMetadata.SchemaName, cloudSnapshot as BotDefinition, throwOnInvalidLink: false, out var schemaName, out var cloudSkill))
+            var schemaName = SkillLink.TryResolveSchemaName(fileAccessor, folderName, anchorMetadata.SchemaName, cloudSnapshot as BotDefinition, throwOnInvalidLink: false, out var resolvedSchemaName, out var cloudSkill) ? resolvedSchemaName : SkillLayout.GetFolderSchemaName(folderName, botName);
+            if (CacheOnlyComponents.HasUnreadableCloudCopy(schemaName, cloudSnapshot))
             {
-                synthesized = cloudSkill;
-                resolvedSchemaName = schemaName;
+                continue;
             }
 
-            if (synthesized == null)
-            {
-                synthesized = SynthesizeLocalSkill(folderName, botName, resolvedSchemaName, anchorMetadata.Description);
-            }
-
-            if (synthesized != null)
+            if ((cloudSkill ?? SynthesizeLocalSkill(folderName, schemaName, anchorMetadata.Description)) is { } synthesized)
             {
                 newSkills.Add(synthesized);
                 skillByFolder[folderName] = synthesized;
@@ -2457,9 +2451,8 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         return owningSkill != null;
     }
 
-    private static BotComponentBase? SynthesizeLocalSkill(string folderName, string botName, string? resolvedSchemaName, string? description)
+    private static BotComponentBase? SynthesizeLocalSkill(string folderName, string? schemaName, string? description)
     {
-        var schemaName = resolvedSchemaName ?? LspProjection.GetSchemaName(SkillLayout.GetSkillFolderPath(folderName), botName, typeof(InlineAgentSkill), AuthoringShape.CliCopilot);
         if (schemaName is null || schemaName.Length == 0)
         {
             return null;
@@ -2911,7 +2904,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         var derivedToReal = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var skillLink in skillLinks)
         {
-            var derived = LspProjection.GetSchemaName($"{LspProjection.BehaviorsFolder}{skillLink.Key}", botName, typeof(InlineAgentSkill), AuthoringShape.CliCopilot);
+            var derived = SkillLayout.GetFolderSchemaName(skillLink.Key, botName);
             if (derived is { Length: > 0 } && !derivedToReal.ContainsKey(derived))
             {
                 derivedToReal[derived] = skillLink.Value;
@@ -3259,7 +3252,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         var skillLinks = SkillLink.ReadSchemaLinks(fileAccessor, botDefinition, throwOnInvalidLink: false, skillFolders);
         foreach (var onDiskName in skillFolders)
         {
-            var schema = skillLinks.TryGetValue(onDiskName, out var linkedSchema) ? linkedSchema : LspProjection.GetSchemaName(SkillLayout.GetSkillFolderPath(onDiskName), botName, typeof(InlineAgentSkill), AuthoringShape.CliCopilot);
+            var schema = skillLinks.TryGetValue(onDiskName, out var linkedSchema) ? linkedSchema : SkillLayout.GetFolderSchemaName(onDiskName, botName);
             if (schema is null || schema.Length == 0 || !targetFolderBySchema.ContainsKey(schema))
             {
                 var displayNameMatchedSchemas = botDefinition.Components.OfType<DialogComponent>()
@@ -5126,13 +5119,12 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         }
 
         var claimedPaths = GetClaimedComponentPaths(fileAccessor, definition);
-        var botName = GetSchemaName(definition);
+        var deletedReadOnlyDefinition = definition.WithComponents(deletedReadOnlyComponents);
         if (isCliAgent)
         {
-            DeleteSkillFoldersOfDeletedComponents(fileAccessor, deletedReadOnlyComponents, claimedPaths, botName);
+            DeleteSkillFoldersOfDeletedComponents(fileAccessor, deletedReadOnlyDefinition, claimedPaths);
         }
 
-        var deletedReadOnlyDefinition = definition.WithComponents(deletedReadOnlyComponents);
         foreach (var file in ListUnclaimedComponentFiles(fileAccessor, claimedPaths, isCliAgent).ToList())
         {
             BotElement? element;
@@ -5145,23 +5137,27 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
                 continue;
             }
 
-            if (element != null && CacheOnlyComponents.HasUnreadableCloudCopy(element, file, deletedReadOnlyDefinition, _pathResolver, botName, isCliAgent ? AuthoringShape.CliCopilot : AuthoringShape.Classic))
+            if (element != null && CacheOnlyComponents.HasUnreadableCloudCopy(element, file, deletedReadOnlyDefinition, _pathResolver, GetSchemaName(definition), isCliAgent ? AuthoringShape.CliCopilot : AuthoringShape.Classic))
             {
                 fileAccessor.Delete(file);
             }
         }
     }
 
-    private static void DeleteSkillFoldersOfDeletedComponents(IFileAccessor fileAccessor, IReadOnlyList<BotComponentBase> deletedComponents, HashSet<string> claimedPaths, string botName)
+    private static void DeleteSkillFoldersOfDeletedComponents(IFileAccessor fileAccessor, DefinitionBase deletedReadOnlyDefinition, HashSet<string> claimedPaths)
     {
-        var deletedSchemaNames = deletedComponents.Select(component => component.SchemaNameString).OfType<string>().Where(schemaName => schemaName.Length > 0).ToHashSet(StringComparer.Ordinal);
-        var unclaimedSkillFolders = SkillLayout.ListSkillFolders(fileAccessor).Where(folder => !claimedPaths.Contains(SkillLayout.GetAnchorPath(folder).ToString()) && !claimedPaths.Contains(SkillLayout.GetLegacyAnchorPath(folder).ToString())).ToList();
-        var linkedSchemaNames = SkillLink.ReadSchemaLinks(fileAccessor, skillFolders: unclaimedSkillFolders);
-        foreach (var folder in unclaimedSkillFolders.Where(folder => deletedSchemaNames.Contains(linkedSchemaNames.TryGetValue(folder, out var linkedSchemaName) ? linkedSchemaName : LspProjection.GetSchemaName(SkillLayout.GetSkillFolderPath(folder), botName, typeof(InlineAgentSkill), AuthoringShape.CliCopilot) ?? string.Empty)))
+        foreach (var skillFolder in ListUnclaimedSkillFolders(fileAccessor, claimedPaths, deletedReadOnlyDefinition).Where(skillFolder => deletedReadOnlyDefinition.TryGetComponentBySchemaName(skillFolder.SchemaName, out _)))
         {
-            fileAccessor.Delete(SkillLayout.GetLegacyAnchorPath(folder));
-            fileAccessor.DeleteDirectory(new AgentFilePath(SkillLayout.GetSkillFolderPath(folder)));
+            fileAccessor.Delete(SkillLayout.GetLegacyAnchorPath(skillFolder.Folder));
+            fileAccessor.DeleteDirectory(new AgentFilePath(SkillLayout.GetSkillFolderPath(skillFolder.Folder)));
         }
+    }
+
+    private static IEnumerable<(string Folder, string SchemaName)> ListUnclaimedSkillFolders(IFileAccessor fileAccessor, HashSet<string> claimedPaths, DefinitionBase cloudDefinition)
+    {
+        var unclaimedSkillFolders = SkillLayout.ListSkillFolders(fileAccessor).Where(folder => !claimedPaths.Contains(SkillLayout.GetAnchorPath(folder).ToString()) && !claimedPaths.Contains(SkillLayout.GetLegacyAnchorPath(folder).ToString())).ToList();
+        var linkedSchemaNames = SkillLink.ReadSchemaLinks(fileAccessor, cloudDefinition as BotDefinition, throwOnInvalidLink: false, unclaimedSkillFolders);
+        return unclaimedSkillFolders.Select(folder => (folder, linkedSchemaNames.TryGetValue(folder, out var linkedSchemaName) ? linkedSchemaName : SkillLayout.GetFolderSchemaName(folder, GetSchemaName(cloudDefinition)) ?? string.Empty));
     }
 
     private HashSet<string> GetClaimedComponentPaths(IFileAccessor fileAccessor, DefinitionBase definition) => definition.Components.Where(CacheOnlyComponents.HasFileProjection).Select(component => ResolveOnDiskComponentPath(fileAccessor, new AgentFilePath(_pathResolver.GetComponentPath(component, definition)), component, definition).ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -6863,7 +6859,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         var pendingDeletes = new List<BotComponentBase>();
         foreach (var cloudComponent in cloudSnapshot.Components)
         {
-            if (!CacheOnlyComponents.IsCacheOnly(cloudComponent) && !localDefinition.TryGetComponentBySchemaName(cloudComponent.SchemaNameString, out var _))
+            if (!CacheOnlyComponents.IsCacheOnly(cloudComponent) && !CacheOnlyComponents.HasUnreadableParent(cloudComponent, cloudSnapshot) && !localDefinition.TryGetComponentBySchemaName(cloudComponent.SchemaNameString, out var _))
             {
                 if (cloudComponent is FileAttachmentComponent && (isRemoteChange || localDefinition is not BotDefinition || (GetParentSkillSchema(cloudComponent, cloudSnapshot) != null && fileAccessor.Exists(ResolveOnDiskComponentPath(fileAccessor, GetStickyComponentPath(cloudComponent, cloudSnapshot, componentFolderOverrides), cloudComponent, cloudSnapshot)))))
                 {
@@ -9041,8 +9037,9 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
     {
         var projectionContext = new ProjectionContext(GetSchemaName(definition));
         var newComponentFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var claimedPaths = GetClaimedComponentPaths(fileAccessor, definition);
 
-        foreach (var file in ListUnclaimedComponentFiles(fileAccessor, GetClaimedComponentPaths(fileAccessor, definition), isCliAgent: true))
+        foreach (var file in ListUnclaimedComponentFiles(fileAccessor, claimedPaths, isCliAgent: true))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -9071,6 +9068,14 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
             if (component != null && error == null)
             {
                 AddNewComponent(updatedComponents, existingSchemaNames, droppedSchemaNames, newComponentFiles, readDiagnostics, component, file);
+            }
+        }
+
+        if (definition.Components.Any(component => !CacheOnlyComponents.HasFileProjection(component)))
+        {
+            foreach (var skillFolder in ListUnclaimedSkillFolders(fileAccessor, claimedPaths, definition).Where(skillFolder => CacheOnlyComponents.HasUnreadableCloudCopy(skillFolder.SchemaName, definition)))
+            {
+                _syncProgress.Report(CacheOnlyComponents.DescribeReadOnlyFile(SkillLayout.TryGetAnchorPath(fileAccessor, skillFolder.Folder, out var anchorPath) ? anchorPath.ToString() : SkillLayout.GetSkillFolderPath(skillFolder.Folder)));
             }
         }
     }

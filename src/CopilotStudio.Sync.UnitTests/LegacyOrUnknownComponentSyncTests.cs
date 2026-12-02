@@ -39,6 +39,10 @@ public class LegacyOrUnknownComponentSyncTests
     private const string TravelSkillName = "Travel";
     private const string TravelSkillSchemaName = AgentSchemaName + ".skill." + TravelSkillName;
     private const string SkillText = "kind: InlineAgentSkill\ncontent: Submit receipts within 30 days.\n";
+    private const string SkillFileDisplayName = "./scripts/check.py";
+    private const string SkillFileSchemaName = AgentSchemaName + ".file.checkpy_1";
+    private const string SkillFileDescription = "Checks receipts";
+    private const string SkillFileText = "print('receipts')";
     private const string TypedKnowledgeFileText = "mcs.metadata:\n  componentName: Foo\nkind: FileAttachmentComponentMetadata\n";
     private const string ParentFolderSchemaName = AgentSchemaName + ".knowledge.Foo";
     private const string UnreadableRecordText = "{\"truncated";
@@ -70,6 +74,7 @@ public class LegacyOrUnknownComponentSyncTests
     {
         ToolFile,
         SkillFolder,
+        SkillFolderWithoutAnchor,
     }
 
     public static IEnumerable<object[]> KindsPoliciesAndShapes => from kind in Enum.GetValues<UnreadableComponent>() from reusePolicy in ReusePolicies from isCliAgent in new[] { false, true } select new object[] { kind, reusePolicy, isCliAgent };
@@ -373,6 +378,7 @@ public class LegacyOrUnknownComponentSyncTests
     [InlineData(StaleLayout.ToolFile, false)]
     [InlineData(StaleLayout.ToolFile, true)]
     [InlineData(StaleLayout.SkillFolder, true)]
+    [InlineData(StaleLayout.SkillFolderWithoutAnchor, true)]
     public async Task LocalFilesWhoseUnreadableCloudCopyIsDeletedInTheCloud_AreDeletedAndNeverRecreated(StaleLayout layout, bool isCliAgent)
     {
         var (component, componentName) = layout == StaleLayout.ToolFile ? (CreateDialogComponent(ConnectedAgentToolSchemaName, ConnectedAgentToolText), HelperToolName) : (CreateExpensesSkill(), ExpensesSkillName);
@@ -382,6 +388,11 @@ public class LegacyOrUnknownComponentSyncTests
         var unreadableCopy = CreateUnreadableCopy(component);
         await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(unreadableCopy) }));
         var filesBeforeTheDelete = GetWorkspaceFiles(fileAccessor);
+        if (layout == StaleLayout.SkillFolderWithoutAnchor)
+        {
+            fileAccessor.Delete(SkillLayout.GetAnchorPath(ExpensesSkillName));
+        }
+
         await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-3", new[] { new BotComponentDelete(unreadableCopy.Id, unreadableCopy.Version) }));
         var saves = CaptureSaves(island);
 
@@ -415,21 +426,62 @@ public class LegacyOrUnknownComponentSyncTests
         Assert.DoesNotContain(saves.SelectMany(save => save.BotComponentChanges), change => change is BotComponentInsert);
     }
 
-    [Fact]
-    public async Task SkillWhoseCloudCopyBecameUnreadable_KeepsItsSchemaNameNextToAReadableSkillSoItIsNeverPushed()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SkillFolderWhoseCloudCopyBecameUnreadable_IsReportedOnceAndNeverPushedNextToAReadableSkill(bool withSkillFile)
     {
         var progress = new List<string>();
         var skill = CreateExpensesSkill();
-        var dataverse = CreateDataverse().Dataverse;
-        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateAgentEntity(isCliAgent: true), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), skill, CreateDialogComponent(TravelSkillSchemaName, SkillText, displayName: TravelSkillName) }, new TestSyncProgress(progress));
+        var dataverse = CreateDataverseThatDownloadsSkillFiles();
+        var (synchronizer, fileAccessor, island, workspace) = await CloneSkillsAsync(dataverse, withSkillFile ? [skill, CreateSkillFile(skill), CreateTravelSkill()] : [skill, CreateTravelSkill()], new TestSyncProgress(progress));
         await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(CreateUnreadableCopy(skill)) }));
+        var filesBeforePush = GetWorkspaceFiles(fileAccessor);
         var saves = CaptureSaves(island);
+        progress.Clear();
 
         await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
 
-        Assert.True(fileAccessor.Exists(SkillLayout.GetAnchorPath(ExpensesSkillName)));
+        Assert.Equal(filesBeforePush, GetWorkspaceFiles(fileAccessor));
         Assert.Empty(saves.SelectMany(save => save.BotComponentChanges));
-        Assert.Contains(CacheOnlyComponents.DescribeReadOnlyFile(SkillLayout.GetAnchorPath(ExpensesSkillName).ToString()), progress);
+        Assert.Single(progress, message => message == CacheOnlyComponents.DescribeReadOnlyFile(SkillLayout.GetAnchorPath(ExpensesSkillName).ToString()));
+    }
+
+    [Fact]
+    public async Task SkillFolderWhoseCloudCopyBecameUnreadable_IsNeverPushedFromADefinitionCompiledBeforeThat()
+    {
+        var skill = CreateExpensesSkill();
+        var dataverse = CreateDataverseThatDownloadsSkillFiles();
+        var (synchronizer, fileAccessor, island, workspace) = await CloneSkillsAsync(dataverse, [skill, CreateSkillFile(skill)]);
+        ReplaceText(fileAccessor, SkillLayout.GetAssetSidecarPath(ExpensesSkillName, SkillFileDisplayName), SkillFileDescription, "Checks every receipt");
+        var definitionWithTheFolder = await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None);
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(CreateUnreadableCopy(skill)) }), localDefinition: definitionWithTheFolder);
+        WriteText(fileAccessor, SkillLayout.GetAssetPath(ExpensesSkillName, "scripts/added.py"), SkillFileText);
+        var saves = CaptureSaves(island);
+
+        await PushAsync(synchronizer, workspace, dataverse, definitionWithTheFolder);
+
+        Assert.Empty(saves.SelectMany(save => save.BotComponentChanges));
+    }
+
+    [Theory]
+    [InlineData(AgentSchemaName + ".skill." + ExpensesSkillName)]
+    [InlineData(ExpensesSkillSchemaName)]
+    public async Task SkillFolderWithoutAnAnchorWhoseCloudCopyBecameUnreadable_IsReportedByItsFolderAndNeverPushed(string schemaName)
+    {
+        var progress = new List<string>();
+        var skill = CreateDialogComponent(schemaName, SkillText, displayName: ExpensesSkillName);
+        var dataverse = CreateDataverseThatDownloadsSkillFiles();
+        var (synchronizer, fileAccessor, island, workspace) = await CloneSkillsAsync(dataverse, [skill], new TestSyncProgress(progress));
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(CreateUnreadableCopy(skill)) }));
+        fileAccessor.Delete(SkillLayout.GetAnchorPath(ExpensesSkillName));
+        var saves = CaptureSaves(island);
+        progress.Clear();
+
+        await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
+
+        Assert.Empty(saves.SelectMany(save => save.BotComponentChanges));
+        Assert.Single(progress, message => message == CacheOnlyComponents.DescribeReadOnlyFile(SkillLayout.GetSkillFolderPath(ExpensesSkillName)));
     }
 
     [Theory]
@@ -745,12 +797,33 @@ public class LegacyOrUnknownComponentSyncTests
 
     private static BotComponentBase CreateExpensesSkill() => CreateDialogComponent(ExpensesSkillSchemaName, SkillText, displayName: ExpensesSkillName);
 
+    private static FileAttachmentComponent CreateSkillFile(BotComponentBase skill)
+    {
+        var builder = new FileAttachmentComponent().WithSchemaName(SkillFileSchemaName).WithDisplayName(SkillFileDisplayName).WithDescription(SkillFileDescription).ToBuilder();
+        builder.Id = Guid.NewGuid();
+        builder.ParentBotComponentId = skill.Id;
+        return builder.Build();
+    }
+
+    private static BotComponentBase CreateTravelSkill() => CreateDialogComponent(TravelSkillSchemaName, SkillText, displayName: TravelSkillName);
+
+    private static Task<(WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace)> CloneSkillsAsync(Mock<ISyncDataverseClient> dataverse, IEnumerable<BotComponentBase> skillComponents, ISyncProgress? progress = null)
+        => CloneAsync(dataverse, CreateAgentEntity(isCliAgent: true), skillComponents.Prepend(CreateTopic("Greeting", UnreferencedActivity)), progress);
+
+    private static Mock<ISyncDataverseClient> CreateDataverseThatDownloadsSkillFiles()
+    {
+        var dataverse = CreateDataverse().Dataverse;
+        dataverse.As<IStreamingKnowledgeFileClient>().Setup(client => client.DownloadKnowledgeFileAsync(It.IsAny<Stream>(), It.IsAny<BotComponentId>(), It.IsAny<CancellationToken>())).Returns<Stream, BotComponentId, CancellationToken>((destination, _, _) => destination.WriteAsync(Encoding.UTF8.GetBytes(SkillFileText), 0, SkillFileText.Length));
+        return dataverse;
+    }
+
     private static LegacyOrUnknownComponent CreateUnreadableCopy(BotComponentBase component)
         => new LegacyOrUnknownComponent.Builder
         {
             Id = component.Id,
             Version = component.Version + 1,
             SchemaName = component.SchemaNameString,
+            DisplayName = component.DisplayName,
             ComponentTypeInt = 9,
             Content = "unreadable",
         }.Build();

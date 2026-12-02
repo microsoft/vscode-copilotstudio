@@ -903,6 +903,23 @@ inputType:
             Assert.Contains(compilation.Model.Components, component => component is DialogComponent && component.SchemaNameString == GreetingSchemaName);
         }
 
+        [Fact]
+        public void Compile_FileWhoseCloudCopyBelongsToAnUnreadableComponent_GetsTheReadOnlyWarning()
+        {
+            var unreadableParentId = Guid.NewGuid();
+            var greeting = CloudCacheJson.CreateDialogComponent(Guid.NewGuid(), GreetingSchemaName, GreetingTopicText);
+            greeting["parentBotComponentId"] = unreadableParentId.ToString();
+
+            var (compilation, documents) = CompileWorkspace(
+                AgentWorkspaceRoot,
+                (".mcs/botdefinition.json", CloudCacheJson.CreateCache(CloudCacheJson.CreateLegacyComponent(unreadableParentId, "msdyn_bot.TransferCall.dialog.fr_FR.lg"), greeting)),
+                ("settings.mcs.yml", AgentSettingsText),
+                ("agent.mcs.yml", AgentFileText),
+                ("topics/Greeting.mcs.yml", GreetingTopicText));
+
+            Assert.Single(compilation.Errors[documents[new FilePath(AgentWorkspaceRoot + "topics/Greeting.mcs.yml")].As<McsLspDocument>()].OfType<ReadOnlyComponentException>());
+        }
+
         public enum ReadOnlyRecordState
         {
             Missing,

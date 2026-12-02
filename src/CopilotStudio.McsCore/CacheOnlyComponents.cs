@@ -19,11 +19,13 @@ internal static class CacheOnlyComponents
 
     internal static DefinitionBase WithoutUnknownComponentKinds(DefinitionBase definition) => HasUnknownComponentKinds(definition) ? definition.WithComponents(definition.Components.Where(component => component is not UnknownBotComponentBase)) : definition;
 
-    internal static bool HasUnreadableCloudCopy(string? schemaName, DefinitionBase cloudCache) => schemaName is { Length: > 0 } && cloudCache.TryGetComponentBySchemaName(schemaName, out var cloudComponent) && !HasFileProjection(cloudComponent);
+    internal static bool HasUnreadableCloudCopy(string? schemaName, DefinitionBase cloudCache) => schemaName is { Length: > 0 } && cloudCache.TryGetComponentBySchemaName(schemaName, out var cloudComponent) && (!HasFileProjection(cloudComponent) || HasUnreadableParent(cloudComponent, cloudCache));
 
     internal static bool HasUnreadableCloudCopy(BotComponentBase localComponent, DefinitionBase cloudCache) => HasUnreadableCloudCopy(localComponent.SchemaNameString, cloudCache) || (localComponent.Id.HasValue && cloudCache.TryGetBotComponentById(localComponent.Id, out var cloudComponent) && !HasFileProjection(cloudComponent));
 
     internal static bool HasUnreadableCloudCopy(BotElement fileModel, AgentFilePath relativePath, DefinitionBase cloudCache, IComponentPathResolver pathResolver, string? botName, AuthoringShape shape) => GetCandidateSchemaNames(fileModel, relativePath, cloudCache, pathResolver, botName, shape).Any(schemaName => HasUnreadableCloudCopy(schemaName, cloudCache));
+
+    internal static bool HasUnreadableParent(BotComponentBase component, DefinitionBase cloudCache) => component.ParentBotComponentId.HasValue && cloudCache.TryGetBotComponentById(component.ParentBotComponentId.Value, out var parent) && !HasFileProjection(parent);
 
     internal static string DescribeReadOnlyFile(string subject) => $"{subject} is read-only in this version because its cloud copy uses content this version can't read. Edit it in Copilot Studio; you can delete this file.";
 
