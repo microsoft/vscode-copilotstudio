@@ -586,7 +586,7 @@ public class StandaloneWorkflowDataverseTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task SaveConnectorAsync_ExpectedVersion_ChecksTheStoredVersionAndUpdatesWithoutIfMatchEachTime(bool withIcon)
+    public async Task SaveConnectorAsync_ExpectedVersion_ChecksTheStoredVersionThenUpdatesOnlyTheExistingRowEachTime(bool withIcon)
     {
         var table = new DataverseConnectorTable();
         var client = table.CreateClient();
@@ -599,7 +599,7 @@ public class StandaloneWorkflowDataverseTests
         var second = await client.SaveConnectorAsync(connector, exists: true, expectedVersion: first.VersionNumber, CancellationToken.None);
 
         Assert.Equal(new[] { "GET", "PATCH", "GET", "PATCH" }, table.Requests.Select(request => request.Method.Method));
-        Assert.All(table.Requests, request => Assert.Null(request.IfMatch));
+        Assert.Equal(new[] { null, "*", null, "*" }, table.Requests.Select(request => request.IfMatch));
         Assert.All(table.Requests.Where(request => request.Method.Method == "PATCH"), request => Assert.Equal(connector.IconBlobBase64, request.Body?["iconblob"]?.GetValue<string>()));
         Assert.Equal(connector.OpenApiDefinition, table.Stored(connector.ConnectorId).OpenApiDefinition);
         Assert.True(first.VersionNumber > version);
@@ -631,6 +631,63 @@ public class StandaloneWorkflowDataverseTests
         await table.CreateClient().SaveConnectorAsync(connector, exists: true, expectedVersion: version, CancellationToken.None);
 
         Assert.Equal(connector.OpenApiDefinition, table.Stored(connector.ConnectorId).OpenApiDefinition);
+    }
+
+    [Fact]
+    public async Task SaveConnectorAsync_TheConnectorIsDeletedAfterTheVersionCheck_FailsWithoutRecreatingIt()
+    {
+        var table = new DataverseConnectorTable();
+        var connector = new CustomConnectorMetadata { ConnectorId = Guid.NewGuid(), Name = "shared_contoso", OpenApiDefinition = "{\"swagger\":\"2.0\"}" };
+        var version = table.Seed(connector);
+        table.AfterQuery = () => table.Delete(connector.ConnectorId);
+
+        var exception = await Assert.ThrowsAsync<DataverseRequestException>(() => table.CreateClient().SaveConnectorAsync(connector, exists: true, expectedVersion: version, CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.NotFound, exception.StatusCode);
+        Assert.False(table.Holds(connector.ConnectorId));
+    }
+
+    [Fact]
+    public async Task SaveConnectorAsync_OverwritingAConnectorTheCloudNoLongerHolds_FailsWithoutRecreatingIt()
+    {
+        var table = new DataverseConnectorTable();
+        var connector = new CustomConnectorMetadata { ConnectorId = Guid.NewGuid(), Name = "shared_contoso", OpenApiDefinition = "{\"swagger\":\"2.0\"}" };
+
+        var exception = await Assert.ThrowsAsync<DataverseRequestException>(() => table.CreateClient().SaveConnectorAsync(connector, exists: true, expectedVersion: null, CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.NotFound, exception.StatusCode);
+        Assert.False(table.Holds(connector.ConnectorId));
+    }
+
+    [Fact]
+    public async Task SaveConnectorAsync_AThrottledUpdate_ChecksTheVersionAgainBeforeRetrying()
+    {
+        var table = new DataverseConnectorTable { ThrottledUpdates = 1 };
+        var connector = new CustomConnectorMetadata { ConnectorId = Guid.NewGuid(), Name = "shared_contoso", OpenApiDefinition = "{\"swagger\":\"2.0\"}" };
+        var version = table.Seed(connector);
+        connector.OpenApiDefinition = "{\"swagger\":\"2.0\",\"host\":\"local.example.com\"}";
+
+        var stored = await table.CreateClient().SaveConnectorAsync(connector, exists: true, expectedVersion: version, CancellationToken.None);
+
+        Assert.Equal(new[] { "GET", "PATCH", "GET", "PATCH" }, table.Requests.Select(request => request.Method.Method));
+        Assert.Equal(connector.OpenApiDefinition, stored.OpenApiDefinition);
+    }
+
+    [Fact]
+    public async Task SaveConnectorAsync_TheCloudChangesWhileAThrottledUpdateWaits_RefusesTheRetry()
+    {
+        var table = new DataverseConnectorTable { ThrottledUpdates = 1 };
+        var connector = new CustomConnectorMetadata { ConnectorId = Guid.NewGuid(), Name = "shared_contoso", OpenApiDefinition = "{\"swagger\":\"2.0\"}" };
+        var version = table.Seed(connector);
+        var portalEdit = "{\"swagger\":\"2.0\",\"host\":\"portal.example.com\"}";
+        table.AfterThrottle = () => table.Seed(new CustomConnectorMetadata { ConnectorId = connector.ConnectorId, Name = "shared_contoso", OpenApiDefinition = portalEdit });
+        connector.OpenApiDefinition = "{\"swagger\":\"2.0\",\"host\":\"local.example.com\"}";
+
+        var exception = await Assert.ThrowsAsync<DataverseRequestException>(() => table.CreateClient().SaveConnectorAsync(connector, exists: true, expectedVersion: version, CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.PreconditionFailed, exception.StatusCode);
+        Assert.Equal(portalEdit, table.Stored(connector.ConnectorId).OpenApiDefinition);
+        Assert.Equal(new[] { "GET", "PATCH", "GET" }, table.Requests.Select(request => request.Method.Method));
     }
 
     [Fact]

@@ -27,9 +27,17 @@ internal sealed class DataverseConnectorTable : HttpMessageHandler
 
     internal Action? AfterQuery { get; set; }
 
+    internal int ThrottledUpdates { get; set; }
+
+    internal Action? AfterThrottle { get; set; }
+
     internal SyncDataverseClient CreateClient() => DataverseTestClient.Create(this);
 
     internal long Seed(CustomConnectorMetadata connector) => Store(connector.ConnectorId, JsonSerializer.SerializeToNode(connector)?.AsObject() ?? throw new Xunit.Sdk.XunitException("Expected a connector row."));
+
+    internal void Delete(Guid connectorId) => _rows.Remove(connectorId);
+
+    internal bool Holds(Guid connectorId) => _rows.ContainsKey(connectorId);
 
     internal CustomConnectorMetadata Stored(Guid connectorId) => _rows[connectorId].Deserialize<CustomConnectorMetadata>() ?? throw new Xunit.Sdk.XunitException("Expected a stored connector.");
 
@@ -84,7 +92,16 @@ internal sealed class DataverseConnectorTable : HttpMessageHandler
 
     private HttpResponseMessage Update(Guid connectorId, JsonObject? body, string? ifMatch, bool representation)
     {
-        if (!_rows.TryGetValue(connectorId, out var row))
+        if (ThrottledUpdates > 0)
+        {
+            ThrottledUpdates--;
+            AfterThrottle?.Invoke();
+
+            return Throttled();
+        }
+
+        var exists = _rows.TryGetValue(connectorId, out var row);
+        if (!exists && ifMatch is not null)
         {
             return DoesNotExist();
         }
@@ -101,6 +118,7 @@ internal sealed class DataverseConnectorTable : HttpMessageHandler
             return UnexpectedError();
         }
 
+        row ??= new JsonObject { ["connectorid"] = connectorId.ToString() };
         foreach (var (column, value) in body)
         {
             row[column] = value?.DeepClone();
@@ -108,7 +126,7 @@ internal sealed class DataverseConnectorTable : HttpMessageHandler
 
         Store(connectorId, row);
 
-        return representation ? Json(HttpStatusCode.OK, Representation(row)) : new HttpResponseMessage(HttpStatusCode.NoContent);
+        return representation ? Json(exists ? HttpStatusCode.OK : HttpStatusCode.Created, Representation(row)) : new HttpResponseMessage(HttpStatusCode.NoContent);
     }
 
     private long Store(Guid connectorId, JsonObject row)
@@ -133,6 +151,14 @@ internal sealed class DataverseConnectorTable : HttpMessageHandler
     private static HttpResponseMessage UnexpectedError() => Error(HttpStatusCode.BadRequest, "0x80040216", "An unexpected error occurred.");
 
     private static HttpResponseMessage DoesNotExist() => Error(HttpStatusCode.NotFound, "0x80040217", "connector Does Not Exist");
+
+    private static HttpResponseMessage Throttled()
+    {
+        var response = Error((HttpStatusCode)429, "0x80072322", "Number of requests exceeded the limit of 6000 over time window of 300 seconds.");
+        response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+
+        return response;
+    }
 
     private static HttpResponseMessage Error(HttpStatusCode status, string code, string message) => Json(status, new JsonObject { ["error"] = new JsonObject { ["code"] = code, ["message"] = message } });
 

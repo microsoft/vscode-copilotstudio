@@ -303,7 +303,7 @@ public class CustomConnectorPushTests : IDisposable
         Assert.Contains("local.example.com", stored.OpenApiDefinition ?? string.Empty, StringComparison.Ordinal);
         Assert.Equal(Convert.ToBase64String(icon), stored.IconBlobBase64);
         Assert.True(stored.VersionNumber > createdVersion);
-        Assert.All(table.Requests, request => Assert.Null(request.IfMatch));
+        Assert.Equal("*", Assert.Single(table.Requests, request => request.Method.Method == "PATCH").IfMatch);
         Assert.Empty(await LocalConnectorChangesAsync(synchronizer));
     }
 
