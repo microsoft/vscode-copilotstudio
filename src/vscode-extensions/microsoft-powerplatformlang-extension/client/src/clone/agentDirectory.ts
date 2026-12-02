@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { lspClient } from '../services/lspClient';
 import { LspMethods } from '../constants';
+import { toFolderUri } from '../utils/genericUtils';
 
 const agentDirectories: Set<string> = new Set();
 
@@ -29,8 +30,7 @@ export function initializeAgentDirectoryHandler(context: vscode.ExtensionContext
       const before = new Set(agentDirectories);
       agentDirectories.clear();
       for (const raw of p.uris ?? []) {
-        const parsed = vscode.Uri.parse(raw.replace(/\/$/, ''));
-        agentDirectories.add(parsed.toString());
+        agentDirectories.add(toFolderUri(raw).toString());
       }
 
       const diffDirectories = computeDiffDirectories(before, agentDirectories);

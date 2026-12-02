@@ -40,6 +40,7 @@ export const CATALOGUE: readonly CatalogueEntry[] = [
     { id: 'C-02', name: 'cloned by msagent, pulled and pushed by vscode', group: 'interop' },
     { id: 'C-03', name: 'cloned by vscode, pulled and pushed by msagent', group: 'interop' },
     { id: 'C-04', name: 'cloned by vscode, pulled and pushed by pac', group: 'interop' },
+    { id: 'C-05', name: 'legacy and new-kind components stay read-only in vscode, pac and msagent', group: 'interop' },
 ];
 
 export const parseGroups = (value: string | undefined): readonly ScenarioSelector[] => {

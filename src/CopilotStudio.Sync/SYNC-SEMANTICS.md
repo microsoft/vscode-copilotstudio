@@ -90,9 +90,8 @@ Entry point: `PullExistingChangesAsync`.
 Entry point: `PushChangesetAsync`.
 
 1. Call Island Control Plane `SaveChangesAsync` with the local changeset. This is atomic: the server receives inserts/updates/deletes and returns confirmation changes with new version numbers and a new change token.
-2. Update cloud cache with the returned changeset.
+2. Write updated workspace files from the returned changeset, then update the cloud cache and write the change token, so a failure while writing files leaves the cloud cache as it was.
 3. Upload knowledge files (file attachments) to blob storage, max 5 parallel.
-4. Write updated workspace files and change token.
 
 Workflows are pushed separately via `UpsertWorkflowForAgentAsync`, which reads each `workflows/{name}-{guid}/` folder and calls `UpdateWorkflowAsync` per workflow.
 
@@ -108,18 +107,29 @@ The `.mcs/` directory is the sync system's internal bookkeeping. It is gitignore
 
 **`changetoken.txt`** — Opaque delta sync token from the Island Control Plane. Passed to `GetComponentsAsync` to receive only components that changed since the token was issued. A null token requests the full component set (used on clone).
 
+**`.readonly-components.json`** — Read-only record: the IDs and schema names of cloud cache components this version can't read (see Cache-only components). Rewritten from the cloud cache on clone and pull only, and removed when no such component remains. It's written to a temporary file that then replaces the record, so it's never left half written, and a failed write fails the clone or pull. Retarget clears and restores it together with the cloud cache, so a failed retarget rolls both back.
+
 **Legacy migration**: If `botdefinition.json` does not exist but `botdefinition.yml` does (old YAML format), `ReadCloudCacheSnapshot` reads the YAML file instead. New writes always use JSON.
 
 ---
 
-## Reusable and managed components
+## Cache-only components
 
-Components from external managed solutions are excluded from workspace file writing. The filter (`IsReusableOrNonCustomizableComponent`) checks two conditions:
+Some components are never projected to workspace files. The filter (`CacheOnlyComponents.IsCacheOnly` in McsCore, shared by Sync and the language server) matches three cases:
 
 1. **Reuse policy**: `ShareContext.ReusePolicy` is `Private` or `Public` (not `Unknown`).
 2. **Managed and non-customizable**: `ManagedProperties.IsManaged == true && IsCustomizable == false`.
+3. **No file projection**: `LegacyOrUnknownComponent`, a legacy (pre-V2) or unrecognized component type that the content service could not convert, such as shared Bot Framework Composer components installed by Dynamics 365 solutions; or a component whose root element is an ObjectModel unknown element (`IUnknownBotElement`, such as `UnknownDialogBase` for a dialog kind newer than this version).
 
-These components remain in the cloud cache and in the `DefinitionBase` for ID tracking, but no `.mcs.yml` file is written. This prevents emitting content that the user should not edit.
+These components remain in the cloud cache and in the `DefinitionBase` for ID tracking, but no `.mcs.yml` file is written. Clone, pull, preview, change detection and push skip them: they never appear as changes, are never deleted on either side, and a pull only refreshes their cloud cache entry. This prevents emitting content that the user should not edit and keeps unsupported component types from blocking sync.
+
+**Read-only record**: components in case 3 are recorded in `.mcs/.readonly-components.json`. A recorded component whose file is missing is kept from the cloud cache instead of read as a local delete, so an update that makes its kind readable never pushes a delete. The next pull writes its file from the cloud cache and drops it from the record. Push adds the case 3 components that its save response or a concurrency refresh brings into the cloud cache and keeps every existing entry, so entries whose files haven't been written yet stay protected until that pull; a reattach that replaces the cloud cache without writing workspace files adds its case 3 components the same way. A record that exists but can't be read protects every component: each one whose file is missing is kept instead of deleted, push leaves the record as it is, the next pull writes all of those files (except components copied from a component collection) and rebuilds the record, and Sync reports why through `ISyncProgress`.
+
+**Read-only list and summary**: `IReadOnlyComponentReader` lists the components in case 3 that aren't also in case 1 or 2 (`CacheOnlyComponents.IsListedReadOnly`), with a cause (`Legacy` for component types 0–8, `Unreadable` for a known type whose data failed to parse, `Newer` for a later type or an unknown root kind) and a label: the root's `kind` for an unknown kind, otherwise the environment's componenttype label, read once per environment only when a listed row needs one (`IComponentTypeLabelOperations`; concurrent reads share one request, a failed read is retried next time, and each caller can stop waiting on its own). Without a Dataverse client the list still comes from the local cloud cache, and labels show the type number, as they do when reading the labels fails or times out; cancelling the request still stops the listing. `GetCloudComponentContent` serializes a cached component without resolving a file path. Clone and pull report one summary line through `ISyncProgress` when the list isn't empty, starting with the fixed prefix `Read-only components:` so hosts can always show it; shared and managed, non-customizable components are never counted.
+
+**Local files whose cloud copy can't be read**: a local file whose cloud match (by schema name, ID, the path its cloud copy projects to, or the projection rules of the folder that directly contains it) is in case 3, such as a stale file, a `dialogs/` file guessed by an older version, or a file written by a newer tool, is never pushed. A file that names its schema name in `mcs.metadata` matches only by that name, and a file of a known kind matches only by the schema name its kind and path give it, so a path never ties a file to another component; only files of an unknown kind are matched by path and folder rules. A file whose cloud copy belongs to a component in case 3, such as a file of a skill, is read-only the same way, and push never deletes such a cloud copy. A CLI skill folder (`behaviors/<folder>/`) whose anchor or link names a component in case 3, or that matches one by folder or display name the way a readable skill's folder does when its anchor is deleted, is read-only as a whole, even when the cloud has other readable skills: skill detection never creates a skill for it or scans it for new files, a skill compiled from it is left out of the push, and reading the workspace reports it once, by its anchor or, without one, by its folder. Each one is reported through `ISyncProgress`, and the language server marks it with a Warning that neither push gate counts and reports no ObjectModel diagnostics for it, even when its content compiles. Sync deletes such a file only when its cloud match is deleted in Copilot Studio: the pull or push that applies the delete removes each file that no remaining component owns and that matched the deleted component by the same rules, and for a CLI agent each skill folder (`behaviors/<folder>/`) that the same skill folder rules tie to the deleted component, so a later push can't recreate the component from them. It removes them before it writes the cloud cache, so if removing them fails, the component stays cached and its files stay protected.
+
+**Unreadable cloud cache**: a cloud cache holding a component kind this version doesn't know (`UnknownBotComponentBase`, written by a newer extension, PAC or msagent) has no usable ID or schema name. Every operation that reads the cache stops with `UnreadableCloudCacheException`, which asks the user to update the tool, and leaves the cache untouched. Clone writes a fresh cache and is not affected.
 
 ---
 

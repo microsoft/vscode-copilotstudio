@@ -11,6 +11,22 @@ const realmToClusterCategory: Record<string, CoreServicesClusterCategory> = {
     "test": CoreServicesClusterCategory.Test,
 };
 
+const portalHostByClusterCategory = new Map<CoreServicesClusterCategory, string>([
+    [DefaultCoreServicesClusterCategory, "copilotstudio.microsoft.com"],
+    ...Object.entries(realmToClusterCategory).map(([realm, clusterCategory]): [CoreServicesClusterCategory, string] => [clusterCategory, `copilotstudio.${realm}.microsoft.com`]),
+    [CoreServicesClusterCategory.Gov, "gcc.powerva.microsoft.us"],
+    [CoreServicesClusterCategory.High, "high.powerva.microsoft.us"],
+]);
+
+/**
+ * Builds the Copilot Studio portal URL of an agent, or undefined when its cluster has no known portal.
+ * @param agentIdentifier The agent, its environment and its cluster.
+ */
+export function buildAgentPortalUrl(agentIdentifier: AgentIdentifier): string | undefined {
+    const host = portalHostByClusterCategory.get(agentIdentifier.clusterCategory);
+    return host && agentIdentifier.agentId ? `https://${host}/environments/${agentIdentifier.environmentId}/agents/${agentIdentifier.agentId}` : undefined;
+}
+
 export function tryGetAgentIdentifier(portalUri: string): AgentIdentifier | null {
     const trimmed = portalUri.trim();
     const match = portalUriRegex.exec(trimmed);

@@ -66,3 +66,11 @@ public interface IEnvironmentVariableOperations
     /// <param name="cancellationToken">Cancels the request.</param>
     Task<EnvironmentVariableDefinitionInfo[]> GetEnvironmentVariableDefinitionsBySchemaNamesAsync(IEnumerable<string> schemaNames, CancellationToken cancellationToken);
 }
+
+/// <summary>Reads the labels an environment gives its bot component types.</summary>
+public interface IComponentTypeLabelOperations
+{
+    /// <summary>Gets the environment's bot component type labels keyed by component type value.</summary>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    Task<IReadOnlyDictionary<long, string>> GetComponentTypeLabelsAsync(CancellationToken cancellationToken);
+}

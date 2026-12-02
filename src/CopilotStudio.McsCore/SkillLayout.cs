@@ -18,6 +18,8 @@ internal static class SkillLayout
 
     internal static string GetSkillFolderPath(string folderName) => $"{LspProjection.BehaviorsFolder}{folderName}";
 
+    internal static string? GetFolderSchemaName(string folderName, string? botName) => LspProjection.GetSchemaName(GetSkillFolderPath(folderName), botName, typeof(InlineAgentSkill), AuthoringShape.CliCopilot);
+
     internal static AgentFilePath GetAnchorPath(string folderName) => new AgentFilePath($"{LspProjection.BehaviorsFolder}{folderName}{AnchorSuffix}");
 
     internal static AgentFilePath GetLegacyAnchorPath(string folderName) => new AgentFilePath($"{LspProjection.BehaviorsFolder}{folderName}{SidecarExtension}");

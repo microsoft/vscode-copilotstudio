@@ -31,3 +31,9 @@ export const isSameUri = (left: Uri, right: Uri): boolean => {
   const normalizedRight = unescape(right.toString().toLowerCase());
   return normalizedLeft === normalizedRight;
 };
+
+/**
+ * Parses a directory URI into its folder URI without a trailing slash.
+ * @param directoryUri The directory URI, with or without a trailing slash.
+ */
+export const toFolderUri = (directoryUri: string): Uri => Uri.parse(directoryUri.replace(/\/$/, ''));

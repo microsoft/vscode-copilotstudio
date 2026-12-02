@@ -65,6 +65,9 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent
                 AgentIsManagedException managedAgent =>
                     NoLog(400, ProtectValue(managedAgent.Message, managedAgent.AgentName, AgentNamePiiType)),
 
+                UnreadableCloudCacheException unreadableCloudCache =>
+                    NoLog(400, unreadableCloudCache.Message),
+
                 InvalidOperationException ioe =>
                     NoLog(400, ioe.Message),
 

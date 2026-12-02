@@ -9,7 +9,7 @@ export interface CleanupTarget {
     name: string;
 }
 
-export type DependencyKind = 'connectionreference' | 'workflow';
+export type DependencyKind = 'connectionreference' | 'workflow' | 'botcomponent';
 
 export interface DependencyTarget {
     kind: DependencyKind;
@@ -28,7 +28,10 @@ export const MINIMUM_PREFIX_LENGTH = 3;
 const DEPENDENCY_ENTITY_SETS: Record<DependencyKind, string> = {
     connectionreference: 'connectionreferences',
     workflow: 'workflows',
+    botcomponent: 'botcomponents',
 };
+
+export const deletedBeforeAgents = (target: DependencyTarget): boolean => target.kind === 'botcomponent';
 
 export const odataLiteral = (value: string): string => value.replace(/'/g, "''");
 
@@ -232,9 +235,12 @@ const resolveConnectionReferenceId = async (dataverseUrl: string, accessToken: s
     return rows[0]?.connectionreferenceid;
 };
 
+const recordedId = async (_dataverseUrl: string, _accessToken: string, target: DependencyTarget): Promise<string | undefined> => target.id;
+
 const DEPENDENCY_ID_RESOLVERS: Record<DependencyKind, (dataverseUrl: string, accessToken: string, target: DependencyTarget) => Promise<string | undefined>> = {
     connectionreference: resolveConnectionReferenceId,
-    workflow: async (_dataverseUrl, _accessToken, target) => target.id,
+    workflow: recordedId,
+    botcomponent: recordedId,
 };
 
 export const deleteDependencies = async (dataverseUrl: string, accessToken: string, targets: readonly DependencyTarget[]): Promise<CleanupOutcome> =>

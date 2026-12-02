@@ -1,6 +1,7 @@
 import * as assert from 'node:assert';
 import { describe, test } from 'node:test';
-import { isChildUri, blankToUndefined } from '../../utils/genericUtils';
+import * as vscode from 'vscode';
+import { isChildUri, blankToUndefined, toFolderUri } from '../../utils/genericUtils';
 
 describe('blankToUndefined', () => {
 	test('treats empty and whitespace-only strings as absent', () => {
@@ -39,5 +40,14 @@ describe('isChildUri', () => {
 
 	test('matches case-insensitively', () => {
 		assert.strictEqual(isChildUri('file:///repo/AGENT/file.yml', 'file:///repo/agent'), true);
+	});
+});
+
+describe('toFolderUri', () => {
+	test('drops a trailing slash so a workspace URI matches its folder', () => {
+		const folder = vscode.Uri.file('/repo/My Agent').toString();
+
+		assert.strictEqual(toFolderUri(`${folder}/`).toString(), folder);
+		assert.strictEqual(toFolderUri(folder).toString(), folder);
 	});
 });

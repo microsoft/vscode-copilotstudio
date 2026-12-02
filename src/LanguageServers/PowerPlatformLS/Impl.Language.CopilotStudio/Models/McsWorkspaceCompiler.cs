@@ -61,7 +61,7 @@ namespace Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Models
             var components = new List<BotComponentBase>();
             var environmentVariables = new List<EnvironmentVariableDefinition>();
 
-            var baseDefinition = FirstOrDefaultDocumentOfType<DefinitionBase>();
+            var baseDefinition = ReadCloudCache(documents);
             var settings = FirstOrDefaultDocumentOfType<BotEntity>();
             var componentCollection = FirstOrDefaultDocumentOfType<BotComponentCollection>();
 
@@ -103,6 +103,7 @@ namespace Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Models
             }
             var skillSchemaLinks = SkillLink.ReadSchemaLinks(fileAccessor, skillIdentityDefinition);
             var cachedComponentsByPath = BuildCachedComponentsByPath(baseDefinition);
+            var hasUnreadableCloudComponents = baseDefinition?.Components.Any(component => !CacheOnlyComponents.HasFileProjection(component)) == true;
 
             foreach (var document in documents.Values)  
             {
@@ -138,10 +139,21 @@ namespace Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Models
 
                 var cachedComponentOverride = cachedComponentsByPath.TryGetValue(mcsDocument.RelativePath.ToString(), out var cachedComponent) ? cachedComponent : null;
 
+                if (hasUnreadableCloudComponents && baseDefinition != null && mcsDocument.FileModel is IUnknownBotElement and BotElement unknownFileModel && CacheOnlyComponents.HasUnreadableCloudCopy(unknownFileModel, mcsDocument.RelativePath, baseDefinition, _componentPathResolver, projectionContext.BotName, authoringShape))
+                {
+                    AddErrorForDocument(errors, document, new ReadOnlyComponentException());
+                    continue;
+                }
+
                 var (component, error) = _fileParser.CompileFile(mcsDocument, projectionContext, authoringShape, childAgentSchemaOverride ?? skillSchemaOverride ?? authoredSchemaOverride ?? cachedComponentOverride?.SchemaNameString);
 
                 if (component != null)
                 {
+                    if (hasUnreadableCloudComponents && baseDefinition != null && CacheOnlyComponents.HasUnreadableCloudCopy(component, baseDefinition))
+                    {
+                        AddErrorForDocument(errors, document, new ReadOnlyComponentException());
+                    }
+
                     if (cachedComponentOverride != null)
                     {
                         var (fileDisplayName, fileDescription) = McsFileParserCore.TryGetMcsMetadata(mcsDocument.FileModel);
@@ -254,10 +266,9 @@ namespace Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Models
                 .OfType<string>()
                 .Where(schemaName => schemaName.Length > 0)
                 .ToHashSet(StringComparer.Ordinal);
-            var additionalComponentsNotInWorkspace = result.Components
-                .Where(IsReusableOrNonCustomizableComponent)
-                .Where(component => component.SchemaNameString is not { Length: > 0 } schemaName || !workspaceSchemaNames.Contains(schemaName));
-            var workspaceComponents = additionalComponentsNotInWorkspace.Concat(components);
+            var componentsNotInWorkspace = result.Components.Where(component => component.SchemaNameString is not { Length: > 0 } schemaName || !workspaceSchemaNames.Contains(schemaName)).ToList();
+            var readOnlyComponentRecord = componentsNotInWorkspace.Any(component => !CacheOnlyComponents.IsCacheOnly(component)) ? ReadOnlyComponentRecord.Read(fileAccessor) : null;
+            var workspaceComponents = componentsNotInWorkspace.Where(component => CacheOnlyComponents.IsCacheOnly(component) || readOnlyComponentRecord?.Protects(component) == true).Concat(components);
             result = result.WithComponents(workspaceComponents);
             
             // Merge connection references from connectionreferences.mcs.yml file
@@ -306,7 +317,7 @@ namespace Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Models
                 var cacheShape = cacheBotDefinition == null ? (AuthoringShape?)null : AgentClassifier.DetectAuthoringShape(cacheBotDefinition.Entity);
                 var componentsByPath = new Dictionary<string, List<BotComponentBase>>(StringComparer.OrdinalIgnoreCase);
 
-                foreach (var component in definition.Components)
+                foreach (var component in definition.Components.Where(CacheOnlyComponents.HasFileProjection))
                 {
                     if (string.IsNullOrEmpty(component.SchemaNameString))
                     {
@@ -355,6 +366,8 @@ namespace Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Models
             }
         }
 
+        internal static DefinitionBase? ReadCloudCache(IReadOnlyDictionary<FilePath, LspDocument> documents) => documents.Values.Select(document => document.As<McsLspDocument>().FileModel).OfType<DefinitionBase>().Select(CacheOnlyComponents.WithoutUnknownComponentKinds).FirstOrDefault();
+
         private static bool HasUnreadableDocument(IReadOnlyDictionary<FilePath, LspDocument> documents)
             => documents.Values.Any(document => document.As<McsLspDocument>() is { IsIcon: false, FileModel: null });
 
@@ -365,23 +378,6 @@ namespace Microsoft.PowerPlatformLS.Impl.Language.CopilotStudio.Models
                 errors[document] = new List<Exception>();
             }
             ((List<Exception>)errors[document]).Add(error);
-        }
-
-        private static bool IsReusableOrNonCustomizableComponent(BotComponentBase component)
-        {
-            bool isReusable = component.ShareContext?.ReusePolicy is BotComponentReusePolicyWrapper reusePolicy
-                && !reusePolicy.IsUnknown() && reusePolicy.Value is BotComponentReusePolicy.Private or BotComponentReusePolicy.Public;
-            if (isReusable)
-            {
-                return true;
-            }
-
-            if (component.ManagedProperties is ManagedProperties mp && mp.IsManaged && !mp.IsCustomizable)
-            {
-                return true;
-            }
-
-            return false;
         }
     }
 }

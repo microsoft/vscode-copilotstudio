@@ -4,12 +4,12 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { renameWorkspace, readSchemaName, copyDirectory, readScalar } from '../ui/lib/renamer';
-import { assertDeletableEnvironment, requireEnvironmentDataverseUrl, assertSafePrefix, matchesPrefix, buildAgentCloneArgs, buildAgentDeleteArgs, msagentFailure, deleteDependencies, findWorkflowArtifacts, shouldSkipCleanup, odataLiteral, stillReferencedBy } from '../ui/lib/cleanup';
+import { assertDeletableEnvironment, requireEnvironmentDataverseUrl, assertSafePrefix, matchesPrefix, buildAgentCloneArgs, buildAgentDeleteArgs, msagentFailure, deleteDependencies, deletedBeforeAgents, findWorkflowArtifacts, shouldSkipCleanup, odataLiteral, stillReferencedBy } from '../ui/lib/cleanup';
 import { parseServerProcessIds } from '../ui/lib/liveness';
 import { activationDecision } from '../ui/lib/reentry';
 import { runVerdict } from '../runnerCore';
 import { classifyPush, reportedFailure, reattachQuickPickRules, APPLY_DONE_TEXT, ERROR_GATE_TEXT, REMOTE_BLOCK_TEXT, CLOUD_DRIFT_TEXT, REATTACH_DONE_SIGNALS, REATTACH_ATTACHED_SIGNALS } from '../ui/lib/commands';
-import { labelsCarry, namesCarry, describeComponentDrift, type ComponentState } from '../ui/lib/dataverse';
+import { labelsCarry, namesCarry, describeComponentDrift, createRow, type ComponentState } from '../ui/lib/dataverse';
 import { cloneArgs, initArgs, deploymentArgs, deploymentNameFor, pullArgs, pushArgs, repairExternalConnection, quoteArgument, CONNECTION_RELATIVE_PATH } from '../ui/lib/external';
 import { hasConflictMarkers, findConflictBlocks, resolveKeepingValue } from '../ui/lib/conflict';
 import { localStateUri, remoteStateUri, componentSchemaName } from '../ui/lib/diffUris';
@@ -61,16 +61,16 @@ const assetIdsIn = (root: string): string[] =>
 		.filter((entry): entry is string => entry !== undefined)
 		.sort();
 
-type StubbedResponse = { ok: boolean; status: number; body: string };
+type StubbedResponse = { ok: boolean; status: number; body: string; headers?: Record<string, string> };
 
-const withStubbedFetch = async <T>(seen: { url: string; method: string }[], reply: () => StubbedResponse, body: () => Promise<T>): Promise<T> => {
+const withStubbedFetch = async <T>(seen: { url: string; method: string; body?: string }[], reply: () => StubbedResponse, body: () => Promise<T>): Promise<T> => {
 	const original = globalThis.fetch;
 
-	globalThis.fetch = (async (url: string, init?: { method?: string }) => {
-		seen.push({ url: String(url), method: init?.method ?? 'GET' });
+	globalThis.fetch = (async (url: string, init?: { method?: string; body?: string }) => {
+		seen.push({ url: String(url), method: init?.method ?? 'GET', ...(init?.body === undefined ? {} : { body: init.body }) });
 		const response = reply();
 
-		return { ok: response.ok, status: response.status, text: async () => response.body };
+		return { ok: response.ok, status: response.status, text: async () => response.body, headers: new Headers(response.headers) };
 	}) as unknown as typeof globalThis.fetch;
 
 	try {
@@ -983,6 +983,43 @@ describe('lsp e2e standalone workflow fixture', () => {
 
 		assert.deepStrictEqual(found, [{ kind: 'workflow', id: 'wf-1', name: 'lspe2e 4f3a workflow' }]);
 		assert.ok(seen[0].url.includes(encodeURIComponent("startswith(name,'lspe2e 4f3a')")), seen[0].url);
+	});
+});
+describe('lsp e2e injected read-only components', () => {
+	test('a row is created by posting it as json, and its id comes from the entity location', async () => {
+		const seen: { url: string; method: string; body?: string }[] = [];
+		const id = await withStubbedFetch(seen, () => ({ ok: true, status: 204, body: '', headers: { 'OData-EntityId': 'https://contoso.crm.dynamics.com/api/data/v9.2/botcomponents(f3f9f65b-95eb-f111-84e9-000d3a367518)' } }), () =>
+			createRow('https://contoso.crm.dynamics.com', 'token', 'botcomponents', { componenttype: 7, content: '# legacy' }));
+
+		assert.strictEqual(id, 'f3f9f65b-95eb-f111-84e9-000d3a367518');
+		assert.deepStrictEqual(seen, [{ url: 'https://contoso.crm.dynamics.com/api/data/v9.2/botcomponents', method: 'POST', body: '{"componenttype":7,"content":"# legacy"}' }]);
+	});
+
+	test('a create that reports no row id fails, so the scenario never loses track of what it must delete', async () => {
+		await assert.rejects(
+			withStubbedFetch([], () => ({ ok: true, status: 204, body: '' }), () => createRow('https://contoso.crm.dynamics.com', 'token', 'botcomponents', {})),
+			/returned no row id/);
+	});
+
+	test('a create the server refuses fails with its status', async () => {
+		await assert.rejects(
+			withStubbedFetch([], () => ({ ok: false, status: 400, body: 'Invalid componenttype' }), () => createRow('https://contoso.crm.dynamics.com', 'token', 'botcomponents', {})),
+			/Dataverse POST failed: 400 Invalid componenttype/);
+	});
+
+	test('an injected component is deleted as a botcomponents row by the id it was created with', async () => {
+		const seen: { url: string; method: string }[] = [];
+		const result = await withStubbedFetch(seen, () => ({ ok: true, status: 204, body: '' }), () =>
+			deleteDependencies('https://contoso.crm.dynamics.com', 'token', [{ kind: 'botcomponent', id: 'bc-1', name: 'abc12_agent.legacy.lspe2e' }]));
+
+		assert.deepStrictEqual(result.deleted, ['botcomponent abc12_agent.legacy.lspe2e']);
+		assert.deepStrictEqual(seen, [{ url: 'https://contoso.crm.dynamics.com/api/data/v9.2/botcomponents(bc-1)', method: 'DELETE' }]);
+	});
+
+	test('only injected components are deleted before the agents, because deleting an agent clones it first', () => {
+		assert.ok(deletedBeforeAgents({ kind: 'botcomponent', id: 'bc-1', name: 'abc12_agent.legacy.lspe2e' }));
+		assert.ok(!deletedBeforeAgents({ kind: 'connectionreference', id: 'cr_one', name: 'one' }));
+		assert.ok(!deletedBeforeAgents({ kind: 'workflow', id: 'wf-1', name: 'lspe2e 4f3a workflow' }));
 	});
 });
 describe('lsp e2e new component sources', () => {

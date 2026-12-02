@@ -34,6 +34,19 @@
         }
 
         [Theory]
+        [InlineData(typeof(UnknownElementError.Builder), true)]
+        [InlineData(typeof(PropertyError.Builder), false)]
+        public void ToLspDiagnostics_UnchangedCloudElement_DowngradesOnlyTheUnknownElementError(Type builderType, bool isDowngraded)
+        {
+            var botDiag = ((BotElementDiagnostic.Builder)Activator.CreateInstance(builderType)!).Build();
+
+            var lspDiag = botDiag.ToLspDiagnostics(new UnknownBotElement.Builder().Build(), new MarkResolver(TestData), isUnchangedCloudElement: true).Single();
+
+            Assert.Equal(isDowngraded ? DiagnosticSeverity.Warning : DiagnosticSeverity.Error, lspDiag.Severity);
+            Assert.Equal(isDowngraded ? ObjectModelExtensions.UnchangedCloudElementMessage : botDiag.ErrorMessage, lspDiag.Message);
+        }
+
+        [Theory]
         [InlineData("=1", 1)]
         [InlineData("1", 0)]
         public void Success_OnExpressionErrorWithSyntax(string syntaxData, int errorColumn)

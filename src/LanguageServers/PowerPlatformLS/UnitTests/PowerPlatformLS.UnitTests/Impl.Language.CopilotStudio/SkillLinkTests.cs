@@ -102,6 +102,19 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.Language.CopilotStudio
         }
 
         [Fact]
+        public void ReadSchemaLinks_LinkToACloudComponentThisVersionCannotRead_KeepsItsSchemaNextToAReadableSkill()
+        {
+            var accessor = new InMemoryFileWriter();
+            WritePackagedSkill(accessor, "expenses", $"{BotName}.skill.expenses_x9Z");
+            var unreadableSkill = new LegacyOrUnknownComponent.Builder { Id = Guid.NewGuid(), SchemaName = $"{BotName}.skill.expenses_x9Z", ComponentTypeInt = 9, Content = "unreadable" }.Build();
+            var cloudDefinition = new BotDefinition().WithComponents(new BotComponentBase[] { CreateSkill($"{BotName}.skill.current", "current"), unreadableSkill });
+
+            var links = SkillLink.ReadSchemaLinks(accessor, cloudDefinition);
+
+            Assert.Equal(unreadableSkill.SchemaNameString, links["expenses"]);
+        }
+
+        [Fact]
         public void ReadSchemaLinks_PayloadSidecar_NotTreatedAsSkillAnchor()
         {
             var accessor = new InMemoryFileWriter();
