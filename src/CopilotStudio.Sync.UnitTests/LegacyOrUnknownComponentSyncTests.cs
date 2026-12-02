@@ -36,7 +36,9 @@ public class LegacyOrUnknownComponentSyncTests
     private const string ConnectedAgentToolText = "kind: ConnectedAgentTool\nhistoryType:\n  kind: ConversationHistory\nbotSchemaName: cr123_helper\n";
     private const string ExpensesSkillName = "Expenses";
     private const string ExpensesSkillSchemaName = AgentSchemaName + ".skill.Expenses_x9Z";
-    private const string ExpensesSkillText = "kind: InlineAgentSkill\ncontent: Submit receipts within 30 days.\n";
+    private const string TravelSkillName = "Travel";
+    private const string TravelSkillSchemaName = AgentSchemaName + ".skill." + TravelSkillName;
+    private const string SkillText = "kind: InlineAgentSkill\ncontent: Submit receipts within 30 days.\n";
     private const string TypedKnowledgeFileText = "mcs.metadata:\n  componentName: Foo\nkind: FileAttachmentComponentMetadata\n";
     private const string ParentFolderSchemaName = AgentSchemaName + ".knowledge.Foo";
     private const string UnreadableRecordText = "{\"truncated";
@@ -318,6 +320,33 @@ public class LegacyOrUnknownComponentSyncTests
         Assert.False(fileAccessor.Exists(ReadOnlyComponentRecord.RecordPath));
     }
 
+    [Fact]
+    public async Task ReattachWithoutWritingFiles_RecordsTheComponentsThisVersionCannotReadSoAnUpdateNeverPushesTheirDeletes()
+    {
+        var topic = CreateTopic("Greeting", UnreferencedActivity);
+        var unknownKind = CreateUnreadableComponent(UnreadableComponent.UnknownTopLevelKind, BotComponentReusePolicy.None);
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, new BotComponentBase[] { topic });
+
+        await ReattachAsync(synchronizer, island, workspace, dataverse, updateWorkspaceDirectory: false, topic, unknownKind);
+
+        await AssertAPushAfterAnUpdateDeletesNothingAsync(synchronizer, fileAccessor, island, workspace, dataverse, unknownKind);
+    }
+
+    [Fact]
+    public async Task FailedRetarget_RestoresTheRecordWithTheCloudCacheSoAnUpdateNeverPushesTheirDeletes()
+    {
+        var unknownKind = CreateUnreadableComponent(UnreadableComponent.UnknownTopLevelKind, BotComponentReusePolicy.None);
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneWithUnreadableComponentAsync(unknownKind, isCliAgent: false, dataverse);
+        var sourceBinding = synchronizer.ResetRemoteBindingState(workspace);
+        await ReattachAsync(synchronizer, island, workspace, dataverse, updateWorkspaceDirectory: true);
+
+        synchronizer.RestoreRemoteBindingState(workspace, sourceBinding);
+
+        await AssertAPushAfterAnUpdateDeletesNothingAsync(synchronizer, fileAccessor, island, workspace, dataverse, unknownKind);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -384,6 +413,23 @@ public class LegacyOrUnknownComponentSyncTests
         Assert.True(stillCached);
         Assert.True(fileAccessor.Exists(SkillLayout.GetAnchorPath(ExpensesSkillName)));
         Assert.DoesNotContain(saves.SelectMany(save => save.BotComponentChanges), change => change is BotComponentInsert);
+    }
+
+    [Fact]
+    public async Task SkillWhoseCloudCopyBecameUnreadable_KeepsItsSchemaNameNextToAReadableSkillSoItIsNeverPushed()
+    {
+        var progress = new List<string>();
+        var skill = CreateExpensesSkill();
+        var dataverse = CreateDataverse().Dataverse;
+        var (synchronizer, fileAccessor, island, workspace) = await CloneAsync(dataverse, CreateAgentEntity(isCliAgent: true), new BotComponentBase[] { CreateTopic("Greeting", UnreferencedActivity), skill, CreateDialogComponent(TravelSkillSchemaName, SkillText, displayName: TravelSkillName) }, new TestSyncProgress(progress));
+        await PullAsync(synchronizer, island, workspace, dataverse, CreateChangeSet("token-2", new[] { new BotComponentUpdate(CreateUnreadableCopy(skill)) }));
+        var saves = CaptureSaves(island);
+
+        await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
+
+        Assert.True(fileAccessor.Exists(SkillLayout.GetAnchorPath(ExpensesSkillName)));
+        Assert.Empty(saves.SelectMany(save => save.BotComponentChanges));
+        Assert.Contains(CacheOnlyComponents.DescribeReadOnlyFile(SkillLayout.GetAnchorPath(ExpensesSkillName).ToString()), progress);
     }
 
     [Theory]
@@ -642,6 +688,12 @@ public class LegacyOrUnknownComponentSyncTests
         await PushAsync(synchronizer, workspace, dataverse, await synchronizer.ReadWorkspaceDefinitionAsync(workspace, CancellationToken.None));
     }
 
+    private static Task ReattachAsync(WorkspaceSynchronizer synchronizer, Mock<IIslandControlPlaneService> island, DirectoryPath workspace, Mock<ISyncDataverseClient> dataverse, bool updateWorkspaceDirectory, params BotComponentBase[] cloudComponents)
+    {
+        SetupRemoteChanges(island, CreateChangeSet("token-2", cloudComponents.Select(component => new BotComponentInsert(component)), bot: CreateBotEntity()));
+        return RetargetSyncAsync(synchronizer, workspace, dataverse, updateWorkspaceDirectory);
+    }
+
     private static async Task AssertAPushAfterAnUpdateDeletesNothingAsync(WorkspaceSynchronizer synchronizer, InMemoryFileAccessor fileAccessor, Mock<IIslandControlPlaneService> island, DirectoryPath workspace, Mock<ISyncDataverseClient> dataverse, BotComponentBase becameReadable)
     {
         MakeReadableInTheCache(fileAccessor, becameReadable);
@@ -691,7 +743,7 @@ public class LegacyOrUnknownComponentSyncTests
         return component.WithShareContext(new ContentShareContext.Builder { ReusePolicy = reusePolicy }.Build());
     }
 
-    private static BotComponentBase CreateExpensesSkill() => CreateDialogComponent(ExpensesSkillSchemaName, ExpensesSkillText, displayName: ExpensesSkillName);
+    private static BotComponentBase CreateExpensesSkill() => CreateDialogComponent(ExpensesSkillSchemaName, SkillText, displayName: ExpensesSkillName);
 
     private static LegacyOrUnknownComponent CreateUnreadableCopy(BotComponentBase component)
         => new LegacyOrUnknownComponent.Builder

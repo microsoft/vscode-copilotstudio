@@ -34,7 +34,7 @@ namespace Microsoft.CopilotStudio.McsCore
             if (linkedSchemaName != null)
             {
                 cloudSkill = cloudSkills.SingleOrDefault(component => string.Equals(component.SchemaNameString, linkedSchemaName, StringComparison.Ordinal));
-                if (cloudSkill != null || (cloudSkills.Count == 0 && IsSchemaForBot(linkedSchemaName, cloudDefinition)))
+                if (cloudSkill != null || (cloudSkills.Count == 0 && IsSchemaForBot(linkedSchemaName, cloudDefinition)) || (cloudDefinition is not null && CacheOnlyComponents.HasUnreadableCloudCopy(linkedSchemaName, cloudDefinition)))
                 {
                     schemaName = linkedSchemaName;
                     return true;

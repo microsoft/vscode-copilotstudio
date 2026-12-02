@@ -89,6 +89,7 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
     {
         BotCachePath,
         OldBotCachePath,
+        ReadOnlyComponentRecord.RecordPath,
         ChangeTokenPath,
         ReferencesBaselinePath,
         ConnectionsCachePath,
@@ -4599,6 +4600,10 @@ internal class WorkspaceSynchronizer : IWorkspaceSynchronizer, IConnectionManage
         {
             await UpdateWorkspaceDirectoryAsync(fileAccessor, workspaceFolder, changeset, definition, deletedComponents: [], dataverseClient, cancellationToken: cancellationToken).ConfigureAwait(false);
             RecordReadOnlyComponents(fileAccessor, definition);
+        }
+        else
+        {
+            ReadOnlyComponentRecord.Merge(fileAccessor, definition);
         }
 
         WriteReferenceBaseline(fileAccessor, workspaceFolder, definition);
