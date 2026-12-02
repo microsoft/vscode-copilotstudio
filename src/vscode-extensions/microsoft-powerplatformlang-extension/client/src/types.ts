@@ -88,6 +88,34 @@ export interface ListKnowledgeFilesResponse extends RemoteApiResponse {
   files: KnowledgeFileInfo[];
 }
 
+export enum ReadOnlyComponentCause {
+  Newer = 0,
+  Legacy = 1,
+  Unreadable = 2,
+}
+
+export interface ReadOnlyComponentInfo {
+  id: string;
+  schemaName: string;
+  displayName: string;
+  cause: ReadOnlyComponentCause;
+  label: string;
+}
+
+export interface ListReadOnlyComponentsRequest {
+  workspaceUri: string;
+  connection?: RemoteApiRequest;
+}
+
+export interface ListReadOnlyComponentsResponse extends RemoteApiResponse {
+  components: ReadOnlyComponentInfo[];
+}
+
+export interface ReadOnlyComponentRequest {
+  workspaceUri: string;
+  componentId: string;
+}
+
 export interface DownloadKnowledgeFilesRequest extends RemoteApiRequest {
   workspaceUri: string;
   schemaNames?: string[];

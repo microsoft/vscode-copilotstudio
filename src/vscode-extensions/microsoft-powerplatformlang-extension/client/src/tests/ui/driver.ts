@@ -6,7 +6,7 @@ import { manifest, records, settings, dataverseToken, selectedGroups, everyRunsD
 import { activationDecision } from './lib/reentry';
 import { orderScenarioFiles } from './lib/groups';
 import { ellipsise, formatSeconds, scenarioLabel, scenarioLine, splitExpectation } from './lib/manifest';
-import { deleteArtifacts, deleteDependencies, findArtifacts, findWorkflowArtifacts, shouldSkipCleanup, verifiedDeletionTarget, type DependencyTarget } from './lib/cleanup';
+import { deleteArtifacts, deleteDependencies, deletedBeforeAgents, findArtifacts, findWorkflowArtifacts, shouldSkipCleanup, verifiedDeletionTarget, type DependencyTarget } from './lib/cleanup';
 import { BAP_SCOPE, signIn } from './lib/dataverse';
 import { installModalStub } from './lib/stubs';
 import { raw, show } from './lib/log';
@@ -117,27 +117,29 @@ const runCleanup = async (prefix: string, dependencies: DependencyTarget[]): Pro
         }
 
         const scratchOutsideWorkspace = path.dirname(settings.runRoot);
+        const injected = await deleteDependencies(dataverseUrl, token, assets.filter(deletedBeforeAgents));
         const agents = await deleteArtifacts(settings.environmentId, targets, scratchOutsideWorkspace);
-        const removed = await deleteDependencies(dataverseUrl, token, assets);
+        const removed = await deleteDependencies(dataverseUrl, token, assets.filter(asset => !deletedBeforeAgents(asset)));
+        const outcomes = [injected, agents, removed];
         const rows: CleanupRow[] = [];
 
-        for (const name of [...agents.deleted, ...removed.deleted]) {
+        for (const name of outcomes.flatMap(outcome => outcome.deleted)) {
             raw(`deleted  ${name}`);
             rows.push({ name, disposition: 'deleted' });
         }
 
-        for (const retained of [...agents.retained, ...removed.retained]) {
+        for (const retained of outcomes.flatMap(outcome => outcome.retained)) {
             raw(`kept     ${retained.name} — ${retained.reason}`);
             rows.push({ name: retained.name, disposition: 'kept' });
         }
 
-        for (const failure of [...agents.failed, ...removed.failed]) {
+        for (const failure of outcomes.flatMap(outcome => outcome.failed)) {
             raw(`FAILED   ${failure.name} — ${failure.error}`);
             rows.push({ name: failure.name, disposition: 'NOT DELETED' });
         }
 
-        const kept = agents.retained.length + removed.retained.length;
-        const failed = agents.failed.length + removed.failed.length;
+        const kept = outcomes.reduce((total, outcome) => total + outcome.retained.length, 0);
+        const failed = outcomes.reduce((total, outcome) => total + outcome.failed.length, 0);
 
         if (failed > 0) {
             return { ok: false, rows, note: `${failed} could not be deleted — see the full log.` };

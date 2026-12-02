@@ -1,6 +1,6 @@
 import * as assert from 'node:assert';
 import { describe, test } from 'node:test';
-import { tryGetAgentIdentifier } from '../../clone/agentIdentifier';
+import { buildAgentPortalUrl, tryGetAgentIdentifier } from '../../clone/agentIdentifier';
 import { CoreServicesClusterCategory, DefaultCoreServicesClusterCategory } from '../../constants';
 
 const ENV = 'fa5c1b48-9fac-e55e-a7f2-f6d063859d08';
@@ -56,5 +56,34 @@ describe('tryGetAgentIdentifier', () => {
 		assert.strictEqual(tryGetAgentIdentifier('https://example.invalid/environments/abc/agents/def'), null);
 		assert.strictEqual(tryGetAgentIdentifier('just some copied text'), null);
 		assert.strictEqual(tryGetAgentIdentifier(''), null);
+	});
+});
+
+describe('buildAgentPortalUrl', () => {
+	const portalUrls: [CoreServicesClusterCategory, string][] = [
+		[CoreServicesClusterCategory.Prod, `https://copilotstudio.microsoft.com/environments/${ENV}/agents/${AGENT}`],
+		[CoreServicesClusterCategory.FirstRelease, `https://copilotstudio.preview.microsoft.com/environments/${ENV}/agents/${AGENT}`],
+		[CoreServicesClusterCategory.Preprod, `https://copilotstudio.preprod.microsoft.com/environments/${ENV}/agents/${AGENT}`],
+		[CoreServicesClusterCategory.Test, `https://copilotstudio.test.microsoft.com/environments/${ENV}/agents/${AGENT}`],
+		[CoreServicesClusterCategory.Gov, `https://gcc.powerva.microsoft.us/environments/${ENV}/agents/${AGENT}`],
+		[CoreServicesClusterCategory.High, `https://high.powerva.microsoft.us/environments/${ENV}/agents/${AGENT}`],
+	];
+
+	for (const [clusterCategory, expected] of portalUrls) {
+		test(`builds the portal url of cluster ${CoreServicesClusterCategory[clusterCategory]}`, () => {
+			assert.strictEqual(buildAgentPortalUrl({ clusterCategory, environmentId: ENV, agentId: AGENT }), expected);
+		});
+	}
+
+	test('a commercial portal url parses back to the same agent', () => {
+		for (const clusterCategory of [CoreServicesClusterCategory.Prod, CoreServicesClusterCategory.FirstRelease, CoreServicesClusterCategory.Preprod, CoreServicesClusterCategory.Test]) {
+			assert.deepStrictEqual(tryGetAgentIdentifier(buildAgentPortalUrl({ clusterCategory, environmentId: ENV, agentId: AGENT }) ?? ''), { clusterCategory, environmentId: ENV, agentId: AGENT });
+		}
+	});
+
+	test('builds no url for a cluster without a known portal or an agent without an id', () => {
+		assert.strictEqual(buildAgentPortalUrl({ clusterCategory: CoreServicesClusterCategory.DoD, environmentId: ENV, agentId: AGENT }), undefined);
+		assert.strictEqual(buildAgentPortalUrl({ clusterCategory: CoreServicesClusterCategory.Mooncake, environmentId: ENV, agentId: AGENT }), undefined);
+		assert.strictEqual(buildAgentPortalUrl({ clusterCategory: CoreServicesClusterCategory.Prod, environmentId: ENV }), undefined);
 	});
 });

@@ -34,7 +34,7 @@ namespace Microsoft.CopilotStudio.McsCore
             if (linkedSchemaName != null)
             {
                 cloudSkill = cloudSkills.SingleOrDefault(component => string.Equals(component.SchemaNameString, linkedSchemaName, StringComparison.Ordinal));
-                if (cloudSkill != null || (cloudSkills.Count == 0 && IsSchemaForBot(linkedSchemaName, cloudDefinition)))
+                if (cloudSkill != null || (cloudSkills.Count == 0 && IsSchemaForBot(linkedSchemaName, cloudDefinition)) || (cloudDefinition is not null && CacheOnlyComponents.HasUnreadableCloudCopy(linkedSchemaName, cloudDefinition)))
                 {
                     schemaName = linkedSchemaName;
                     return true;
@@ -45,6 +45,12 @@ namespace Microsoft.CopilotStudio.McsCore
             if (cloudSkill?.SchemaNameString is { } matchedSchemaName)
             {
                 schemaName = matchedSchemaName;
+                return true;
+            }
+
+            if (MatchCloudSkill(skillName, cloudDefinition, cloudDefinition?.Components.Where(component => !CacheOnlyComponents.HasFileProjection(component) && component.SchemaNameString is { } componentSchemaName && IsSchemaForBot(componentSchemaName, cloudDefinition)).ToList() ?? new List<BotComponentBase>(), throwOnAmbiguousMatch: false)?.SchemaNameString is { } unreadableSkillSchemaName)
+            {
+                schemaName = unreadableSkillSchemaName;
                 return true;
             }
 
@@ -93,12 +99,12 @@ namespace Microsoft.CopilotStudio.McsCore
             return !string.IsNullOrEmpty(botName) && schemaName.StartsWith($"{botName}.skill.", StringComparison.Ordinal);
         }
 
-        private static DialogComponent? MatchCloudSkill(string skillName, BotDefinition? cloudDefinition, IReadOnlyCollection<DialogComponent> cloudSkills, bool throwOnAmbiguousMatch)
+        private static T? MatchCloudSkill<T>(string skillName, BotDefinition? cloudDefinition, IReadOnlyCollection<T> cloudSkills, bool throwOnAmbiguousMatch) where T : BotComponentBase
         {
             var botName = cloudDefinition?.Entity?.SchemaName.Value;
             if (!string.IsNullOrEmpty(botName))
             {
-                var derivedSchema = LspProjection.GetSchemaName(SkillLayout.GetSkillFolderPath(skillName), botName, typeof(InlineAgentSkill), AuthoringShape.CliCopilot);
+                var derivedSchema = SkillLayout.GetFolderSchemaName(skillName, botName);
                 var exactSchemaMatch = cloudSkills.SingleOrDefault(component => string.Equals(component.SchemaNameString, derivedSchema, StringComparison.Ordinal));
                 if (exactSchemaMatch != null)
                 {

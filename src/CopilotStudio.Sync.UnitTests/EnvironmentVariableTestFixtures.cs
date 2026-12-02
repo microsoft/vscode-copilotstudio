@@ -98,17 +98,21 @@ internal static class EnvironmentVariableTestFixtures
 
     internal static Task<(WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace)> CloneAsync(Mock<ISyncDataverseClient> dataverse, IEnumerable<BotComponentBase> components, params EnvironmentVariableDefinition[] environmentVariables) => CloneAsync(dataverse, CreateBotEntity(), components, environmentVariables);
 
-    internal static async Task<(WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace)> CloneAsync(Mock<ISyncDataverseClient> dataverse, BotEntity bot, IEnumerable<BotComponentBase> components, params EnvironmentVariableDefinition[] environmentVariables)
+    internal static Task<(WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace)> CloneAsync(Mock<ISyncDataverseClient> dataverse, BotEntity bot, IEnumerable<BotComponentBase> components, params EnvironmentVariableDefinition[] environmentVariables) => CloneAsync(dataverse, bot, components, progress: null, environmentVariables);
+
+    internal static async Task<(WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace)> CloneAsync(Mock<ISyncDataverseClient> dataverse, BotEntity bot, IEnumerable<BotComponentBase> components, ISyncProgress? progress, params EnvironmentVariableDefinition[] environmentVariables)
     {
-        var (synchronizer, fileAccessor, island, workspace) = CreateWorkspace();
+        var (synchronizer, fileAccessor, island, workspace) = CreateWorkspace(progress);
         SetupRemoteChanges(island, CreateChangeSet("token-1", components.Select(component => new BotComponentInsert(component)), environmentVariables.Select(environmentVariable => new EnvironmentVariableInsert(environmentVariable)), bot));
         await synchronizer.CloneChangesAsync(workspace, new ReferenceTracker(), ComponentWriterDefensiveTests.CreateMockOperationContext(), dataverse.Object, new AgentSyncInfo { AgentId = Guid.NewGuid() }, CancellationToken.None);
         return (synchronizer, fileAccessor, island, workspace);
     }
 
-    internal static (WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace) CreateWorkspace(params EnvironmentVariableDefinition[] environmentVariables)
+    internal static (WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace) CreateWorkspace(params EnvironmentVariableDefinition[] environmentVariables) => CreateWorkspace(progress: null, environmentVariables);
+
+    internal static (WorkspaceSynchronizer Synchronizer, InMemoryFileAccessor FileAccessor, Mock<IIslandControlPlaneService> Island, DirectoryPath Workspace) CreateWorkspace(ISyncProgress? progress, params EnvironmentVariableDefinition[] environmentVariables)
     {
-        var (synchronizer, fileAccessorFactory, island) = ComponentWriterDefensiveTests.CreateSyncInfrastructure();
+        var (synchronizer, fileAccessorFactory, island) = ComponentWriterDefensiveTests.CreateSyncInfrastructure(progress);
         var workspace = new DirectoryPath($"c:/test/environment-variables-{Guid.NewGuid():N}/");
         var fileAccessor = (InMemoryFileAccessor)fileAccessorFactory.Create(workspace);
         foreach (var environmentVariable in environmentVariables)

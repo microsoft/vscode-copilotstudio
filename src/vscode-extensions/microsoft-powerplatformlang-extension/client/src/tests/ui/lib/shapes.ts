@@ -53,7 +53,7 @@ export const SHAPES: readonly ShapeDescriptor[] = [
         deletableExtraPaths: [],
         componentKind: 'topic',
         componentName: 'Goodbye',
-        scenarios: ['A-01', 'B-01', 'B-02', 'B-03', 'B-04', 'B-05', 'B-06', 'B-07', 'B-08', 'D-01', 'D-02', 'D-03', 'D-04', 'D-05', 'E-01', 'E-02', 'E-03', 'E-04', 'F-01', 'F-02', 'C-01', 'C-02', 'C-03', 'C-04'],
+        scenarios: ['A-01', 'B-01', 'B-02', 'B-03', 'B-04', 'B-05', 'B-06', 'B-07', 'B-08', 'D-01', 'D-02', 'D-03', 'D-04', 'D-05', 'E-01', 'E-02', 'E-03', 'E-04', 'F-01', 'F-02', 'C-01', 'C-02', 'C-03', 'C-04', 'C-05'],
     },
     {
         id: 'cli',
@@ -77,7 +77,7 @@ export const SHAPES: readonly ShapeDescriptor[] = [
         deletableExtraPaths: ['capabilities/knowledge/files/File 3.txt'],
         componentKind: 'skill',
         componentName: 'skill-1',
-        scenarios: ['A-01', 'B-01', 'B-02', 'B-03', 'B-04', 'B-05', 'B-06', 'B-07', 'B-08', 'D-01', 'D-02', 'D-03', 'D-04', 'D-05', 'E-01', 'E-02', 'E-03', 'E-04', 'F-01', 'F-02', 'C-01', 'C-02', 'C-03', 'C-04'],
+        scenarios: ['A-01', 'B-01', 'B-02', 'B-03', 'B-04', 'B-05', 'B-06', 'B-07', 'B-08', 'D-01', 'D-02', 'D-03', 'D-04', 'D-05', 'E-01', 'E-02', 'E-03', 'E-04', 'F-01', 'F-02', 'C-01', 'C-02', 'C-03', 'C-04', 'C-05'],
     },
 ];
 

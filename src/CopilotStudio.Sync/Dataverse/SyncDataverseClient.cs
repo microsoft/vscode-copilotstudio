@@ -15,10 +15,11 @@ using Microsoft.CopilotStudio.Sync.Copy;
 
 namespace Microsoft.CopilotStudio.Sync.Dataverse;
 
-public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowDataverseClient, ISyncComponentCollectionDataverseClient, IStreamingKnowledgeFileClient, ICustomConnectorOperations, ICopyDataverseClient, IEnvironmentVariableOperations
+public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowDataverseClient, ISyncComponentCollectionDataverseClient, IStreamingKnowledgeFileClient, ICustomConnectorOperations, ICopyDataverseClient, IEnvironmentVariableOperations, IComponentTypeLabelOperations
 {
     private readonly IDataverseHttpClientAccessor _httpClientAccessor;
     private readonly AsyncLocal<string> _dataverseUrl = new();
+    private readonly ConcurrentDictionary<string, Lazy<Task<IReadOnlyDictionary<long, string>>>> _componentTypeLabels = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _connectorEnvironmentSuffixes = new(StringComparer.OrdinalIgnoreCase);
     private string DataverseUrl => _dataverseUrl.Value
         ?? throw new InvalidOperationException("Dataverse URL is not set. Call SetDataverseUrl before making API calls.");
@@ -334,6 +335,57 @@ public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowData
     public virtual Task<ConnectionReferenceInfo[]> GetConnectionReferencesByLogicalNamesAsync(IEnumerable<string> logicalNames, CancellationToken cancellationToken) => QueryByNamesAsync<ConnectionReferenceInfo>("connectionreferences", "connectionreferenceid,connectionreferencelogicalname,connectorid,connectionid,versionnumber", "connectionreferencelogicalname", logicalNames, cancellationToken);
 
     public virtual Task<EnvironmentVariableDefinitionInfo[]> GetEnvironmentVariableDefinitionsBySchemaNamesAsync(IEnumerable<string> schemaNames, CancellationToken cancellationToken) => QueryByNamesAsync<EnvironmentVariableDefinitionInfo>("environmentvariabledefinitions", "environmentvariabledefinitionid,schemaname,ismanaged,versionnumber", "schemaname", schemaNames, cancellationToken, "environmentvariabledefinition_environmentvariablevalue($select=environmentvariablevalueid,versionnumber;$orderby=createdon desc;$top=1)");
+
+    public virtual Task<IReadOnlyDictionary<long, string>> GetComponentTypeLabelsAsync(CancellationToken cancellationToken)
+    {
+        var dataverseUrl = DataverseUrl;
+        return WaitAsync(_componentTypeLabels.GetOrAdd(dataverseUrl, _ => new Lazy<Task<IReadOnlyDictionary<long, string>>>(() => ReadComponentTypeLabelsAsync(dataverseUrl))).Value, cancellationToken);
+    }
+
+    private async Task<IReadOnlyDictionary<long, string>> ReadComponentTypeLabelsAsync(string dataverseUrl)
+    {
+        try
+        {
+            return ReadComponentTypeLabels(await SendAsync<JsonElement>(HttpMethod.Get, $"{dataverseUrl}/api/data/v9.2/EntityDefinitions(LogicalName='botcomponent')/Attributes(LogicalName='componenttype')/Microsoft.Dynamics.CRM.PicklistAttributeMetadata?$select=LogicalName&$expand=OptionSet($select=Options)", null, false, CancellationToken.None).ConfigureAwait(false));
+        }
+        catch (Exception)
+        {
+            _componentTypeLabels.TryRemove(dataverseUrl, out _);
+            throw;
+        }
+    }
+
+#if NETSTANDARD2_0
+    private static async Task<T> WaitAsync<T>(Task<T> task, CancellationToken cancellationToken)
+    {
+        var cancelled = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (cancellationToken.Register(() => cancelled.TrySetCanceled(cancellationToken)))
+        {
+            return await (await Task.WhenAny(task, cancelled.Task).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+    }
+#else
+    private static Task<T> WaitAsync<T>(Task<T> task, CancellationToken cancellationToken) => task.WaitAsync(cancellationToken);
+#endif
+
+    private static Dictionary<long, string> ReadComponentTypeLabels(JsonElement metadata)
+    {
+        var labels = new Dictionary<long, string>();
+        if (metadata.ValueKind != JsonValueKind.Object || !metadata.TryGetProperty("OptionSet", out var optionSet) || optionSet.ValueKind != JsonValueKind.Object || !optionSet.TryGetProperty("Options", out var options) || options.ValueKind != JsonValueKind.Array)
+        {
+            return labels;
+        }
+
+        foreach (var option in options.EnumerateArray())
+        {
+            if (option.ValueKind == JsonValueKind.Object && option.TryGetProperty("Value", out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var componentType) && option.TryGetProperty("Label", out var label) && label.ValueKind == JsonValueKind.Object && label.TryGetProperty("UserLocalizedLabel", out var localizedLabel) && localizedLabel.ValueKind == JsonValueKind.Object && localizedLabel.TryGetProperty("Label", out var text) && text.ValueKind == JsonValueKind.String && text.GetString() is { Length: > 0 } name)
+            {
+                labels[componentType] = name;
+            }
+        }
+
+        return labels;
+    }
 
     private async Task<TRecord[]> QueryByNamesAsync<TRecord>(string entitySetName, string columns, string nameColumn, IEnumerable<string> names, CancellationToken cancellationToken, string? expand = null)
     {

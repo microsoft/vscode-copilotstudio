@@ -663,45 +663,28 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Contracts.FileLayout
             Assert.True(missingLayout.Count == 0, $"Missing LS layout entries for: {string.Join(", ", missingLayout)}");
         }
 
-        /// <summary>
-        /// Verifies all DialogBase concrete types map to a known dialog projection group.
-        /// This catches new dialog types that require LS routing updates.
-        /// </summary>
-        [Fact]
-        public void AllDialogBaseTypes_MapToKnownDialogGroups()
+        [Theory]
+        [InlineData(AuthoringShape.Classic)]
+        [InlineData(AuthoringShape.CliCopilot)]
+        public void AllDialogKinds_ResolveToARealFolder(AuthoringShape shape)
         {
-            var dialogTypes = typeof(DialogBase).Assembly
+            var dialogKinds = typeof(DialogBase).Assembly
                 .GetTypes()
-                .Where(t => t.IsClass && !t.IsAbstract)
-                .Where(t => typeof(DialogBase).IsAssignableFrom(t))
-                .Where(t => !t.Name.StartsWith("Unknown", StringComparison.Ordinal))
-                .ToList();
+                .Where(type => type.IsClass && !type.IsAbstract && typeof(DialogBase).IsAssignableFrom(type) && !typeof(IUnknownBotElement).IsAssignableFrom(type));
 
-            // Routed by LspProjection (classic + CLI). A new ObjectModel dialog type must fail this test until it is reviewed and routed explicitly.
-            var unmapped = dialogTypes
-                .Where(t => !typeof(AdaptiveDialog).IsAssignableFrom(t)
-                            && !typeof(TaskDialog).IsAssignableFrom(t)
-                            && !typeof(AgentDialog).IsAssignableFrom(t)                            
-                            && !typeof(ConnectorTool).IsAssignableFrom(t)
-                            && !typeof(McpTool).IsAssignableFrom(t)
-                            && !typeof(FabricTool).IsAssignableFrom(t)
-                            && !typeof(WorkflowTool).IsAssignableFrom(t)
-                            && !typeof(InlineAgentSkill).IsAssignableFrom(t)
-                            && !typeof(ConnectedAgentTool).IsAssignableFrom(t)
-                            && !typeof(PackagedMcpTool).IsAssignableFrom(t)
-                            && !typeof(BrokeredMcpTool).IsAssignableFrom(t)
-                            && !typeof(PackagedBrokeredMcpTool).IsAssignableFrom(t)
-                            && !typeof(IQCapability).IsAssignableFrom(t)
-                            && !typeof(ImportedPackageSkill).IsAssignableFrom(t)
-                            && !typeof(AgentToAgentTool).IsAssignableFrom(t)
-                            && !typeof(SDKAgentTool).IsAssignableFrom(t)
-                            && !typeof(FoundryAgentTool).IsAssignableFrom(t)
-                            && !typeof(AgentHook).IsAssignableFrom(t)
-                        )
-                .Select(t => t.FullName)
-                .ToList();
+            Assert.Null(DescribeDialogKindsWithoutFolder(dialogKinds, shape));
+        }
 
-            Assert.True(unmapped.Count == 0, $"DialogBase types not mapped to topics/actions/agents: {string.Join(", ", unmapped)}");
+        [Theory]
+        [InlineData(AuthoringShape.Classic)]
+        [InlineData(AuthoringShape.CliCopilot)]
+        public void DialogKindsWithoutFolder_AreNamedInTheFailure(AuthoringShape shape)
+        {
+            var failure = DescribeDialogKindsWithoutFolder([typeof(AdaptiveDialog), typeof(UnknownDialogBase)], shape);
+
+            Assert.NotNull(failure);
+            Assert.Contains(nameof(UnknownDialogBase), failure);
+            Assert.DoesNotContain(nameof(AdaptiveDialog), failure);
         }
 
         /// <summary>
@@ -743,6 +726,12 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Contracts.FileLayout
         private static string GetRuleInfix(IComponentProjector projector)
         {
             return LspProjection.GetRuleInfixForElementType(projector.ElementType) ?? projector.Infix;
+        }
+
+        private static string? DescribeDialogKindsWithoutFolder(IEnumerable<Type> dialogKinds, AuthoringShape shape)
+        {
+            var kindsWithoutFolder = dialogKinds.Where(kind => LspProjection.GetRuleFolderForElementType(kind, shape) is not { } folder || folder == LspProjection.DefaultDialogProjection.Folder).Select(kind => kind.Name).ToList();
+            return kindsWithoutFolder.Count == 0 ? null : $"Dialog kinds that reach only the generic {LspProjection.DefaultDialogProjection.Folder} fallback in {shape} rules; add an LspProjection rule for their base class: {string.Join(", ", kindsWithoutFolder)}";
         }
 
         private static bool HasFolderMapping(Type componentType)

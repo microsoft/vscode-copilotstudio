@@ -653,3 +653,29 @@ public class KnowledgeFileInfo
 }
 
 #endregion
+
+#region ReadOnlyComponents
+
+/// <summary>Why this tool can't edit a component.</summary>
+public enum ReadOnlyComponentCause
+{
+    Newer,
+    Legacy,
+    Unreadable,
+}
+
+/// <summary>A component of the agent that this tool keeps only in the cloud because it can't edit it.</summary>
+public class ReadOnlyComponentInfo
+{
+    public string Id { get; init; } = string.Empty;
+
+    public string SchemaName { get; init; } = string.Empty;
+
+    public string DisplayName { get; init; } = string.Empty;
+
+    public ReadOnlyComponentCause Cause { get; init; }
+
+    public string Label { get; init; } = string.Empty;
+}
+
+#endregion
