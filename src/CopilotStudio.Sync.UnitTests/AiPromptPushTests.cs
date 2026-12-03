@@ -2,7 +2,6 @@
 
 using Microsoft.Agents.ObjectModel;
 using Microsoft.Agents.Platform.Content;
-using Microsoft.Agents.Platform.Content.Abstractions;
 using Microsoft.CopilotStudio.McsCore;
 using Microsoft.CopilotStudio.Sync.Dataverse;
 using Moq;
@@ -380,11 +379,7 @@ public class AiPromptPushTests : IDisposable
         handler.Protected()
             .Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":{\"message\":\"invalid prompt\"}}") });
-        var accessor = new Mock<IDataverseHttpClientAccessor>();
-        accessor.Setup(a => a.CreateClient()).Returns(new HttpClient(handler.Object));
-        var client = new SyncDataverseClient(accessor.Object);
-        client.SetDataverseUrl("https://test.crm.dynamics.com");
-        return client;
+        return DataverseTestClient.Create(handler.Object);
     }
 
     [Fact]

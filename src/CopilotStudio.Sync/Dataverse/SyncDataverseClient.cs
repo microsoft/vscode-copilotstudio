@@ -19,7 +19,6 @@ public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowData
 {
     private readonly IDataverseHttpClientAccessor _httpClientAccessor;
     private readonly AsyncLocal<string> _dataverseUrl = new();
-    private readonly ConcurrentDictionary<string, bool> _connectorVersionChecks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Lazy<Task<IReadOnlyDictionary<long, string>>>> _componentTypeLabels = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _connectorEnvironmentSuffixes = new(StringComparer.OrdinalIgnoreCase);
     private string DataverseUrl => _dataverseUrl.Value
@@ -522,43 +521,17 @@ public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowData
         }
 
         var connectorUrl = $"{ConnectorsUrl}({connector.ConnectorId})";
-        var ifMatchVersion = exists && expectedVersion is { } version ? await GetConnectorIfMatchVersionAsync(connector.ConnectorId, version, cancellationToken).ConfigureAwait(false) : null;
-        return await SendAsync<CustomConnectorMetadata>(exists ? HttpMethodHelper.Patch : HttpMethod.Post, $"{(exists ? connectorUrl : ConnectorsUrl)}?$select={ConnectorColumns}", CreateConnectorRequestBody(connector, exists), expectReturn: true, cancellationToken, ifMatchVersion: ifMatchVersion).ConfigureAwait(false)
+        return await SendAsync<CustomConnectorMetadata>(exists ? HttpMethodHelper.Patch : HttpMethod.Post, $"{(exists ? connectorUrl : ConnectorsUrl)}?$select={ConnectorColumns}", CreateConnectorRequestBody(connector, exists), expectReturn: true, cancellationToken, ifMatch: exists ? System.Net.Http.Headers.EntityTagHeaderValue.Any : null, beforeEachAttempt: exists && expectedVersion is { } version ? attemptCancellation => RequireConnectorVersionAsync(connector.ConnectorId, version, attemptCancellation) : null).ConfigureAwait(false)
             ?? await SendAsync<CustomConnectorMetadata>(HttpMethod.Get, $"{connectorUrl}?$select={ConnectorColumns}", null, false, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Connector '{connector.ConnectorId}' was not returned after it was saved.");
     }
 
-    private async Task<long?> GetConnectorIfMatchVersionAsync(Guid connectorId, long expectedVersion, CancellationToken cancellationToken)
+    private async Task RequireConnectorVersionAsync(Guid connectorId, long expectedVersion, CancellationToken cancellationToken)
     {
-        if (await ChecksConnectorVersionsAsync(cancellationToken).ConfigureAwait(false))
+        if ((await GetConnectorVersionsByIdsAsync(new[] { connectorId }, cancellationToken).ConfigureAwait(false)).FirstOrDefault()?.VersionNumber != expectedVersion)
         {
-            return expectedVersion;
+            throw new DataverseRequestException(System.Net.HttpStatusCode.PreconditionFailed, $"Connector '{connectorId}' no longer has version {expectedVersion}.");
         }
-
-        return (await GetConnectorVersionsByIdsAsync(new[] { connectorId }, cancellationToken).ConfigureAwait(false)).FirstOrDefault()?.VersionNumber == expectedVersion
-            ? null
-            : throw new DataverseRequestException(System.Net.HttpStatusCode.PreconditionFailed, $"Connector '{connectorId}' no longer has version {expectedVersion}.");
-    }
-
-    private async Task<bool> ChecksConnectorVersionsAsync(CancellationToken cancellationToken)
-    {
-        var dataverseUrl = DataverseUrl;
-        if (_connectorVersionChecks.TryGetValue(dataverseUrl, out var checksVersions))
-        {
-            return checksVersions;
-        }
-
-        JsonElement metadata;
-        try
-        {
-            metadata = await SendAsync<JsonElement>(HttpMethod.Get, $"{dataverseUrl}/api/data/v9.2/EntityDefinitions(LogicalName='connector')?$select=IsOptimisticConcurrencyEnabled", null, false, cancellationToken).ConfigureAwait(false);
-        }
-        catch (DataverseRequestException exception)
-        {
-            throw new InvalidOperationException("Could not confirm that the environment refuses connector updates based on an outdated copy. Try again, or overwrite the cloud copy.", exception);
-        }
-
-        return _connectorVersionChecks.GetOrAdd(dataverseUrl, metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty("IsOptimisticConcurrencyEnabled", out var enabled) && enabled.ValueKind == JsonValueKind.True);
     }
 
     private static Dictionary<string, object?> CreateConnectorRequestBody(CustomConnectorMetadata connector, bool exists)
@@ -983,12 +956,12 @@ public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowData
         return requested;
     }
 
-    private async Task<T?> SendAsync<T>(HttpMethod httpMethod, string requestUrl, object? requestBody, bool expectReturn, CancellationToken cancellationToken, string? preference = null, long? ifMatchVersion = null)
+    private async Task<T?> SendAsync<T>(HttpMethod httpMethod, string requestUrl, object? requestBody, bool expectReturn, CancellationToken cancellationToken, string? preference = null, System.Net.Http.Headers.EntityTagHeaderValue? ifMatch = null, Func<CancellationToken, Task>? beforeEachAttempt = null)
     {
         var requestUri = RequireDataverseOrigin(requestUrl);
         var body = requestBody is null ? null : JsonSerializer.SerializeToUtf8Bytes(requestBody, JsonSerializerOptions);
 
-        using var responseMessage = await _retryPolicy.SendAsync(_httpClientAccessor.CreateClient(), () => CreateRequest(httpMethod, requestUri, body, expectReturn ? "return=representation" : preference, ifMatchVersion), HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        using var responseMessage = await _retryPolicy.SendAsync(_httpClientAccessor.CreateClient(), () => CreateRequest(httpMethod, requestUri, body, expectReturn ? "return=representation" : preference, ifMatch), HttpCompletionOption.ResponseHeadersRead, cancellationToken, beforeEachAttempt).ConfigureAwait(false);
 
         if (!responseMessage.IsSuccessStatusCode)
         {
@@ -1025,7 +998,7 @@ public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowData
         return await JsonSerializer.DeserializeAsync<T>(bufferStream, JsonSerializerOptions, cancellationToken).ConfigureAwait(false);
     }
 
-    private HttpRequestMessage CreateRequest(HttpMethod httpMethod, Uri requestUri, byte[]? body, string? preference, long? ifMatchVersion = null)
+    private HttpRequestMessage CreateRequest(HttpMethod httpMethod, Uri requestUri, byte[]? body, string? preference, System.Net.Http.Headers.EntityTagHeaderValue? ifMatch = null)
     {
         var requestMessage = new HttpRequestMessage(httpMethod, requestUri);
         requestMessage.Headers.Add("OData-MaxVersion", "4.0");
@@ -1037,9 +1010,9 @@ public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowData
             requestMessage.Headers.Add("Prefer", preference);
         }
 
-        if (ifMatchVersion is { } version)
+        if (ifMatch is not null)
         {
-            requestMessage.Headers.IfMatch.Add(new System.Net.Http.Headers.EntityTagHeaderValue($"\"{version.ToString(System.Globalization.CultureInfo.InvariantCulture)}\"", isWeak: true));
+            requestMessage.Headers.IfMatch.Add(ifMatch);
         }
 
         if (body is not null)

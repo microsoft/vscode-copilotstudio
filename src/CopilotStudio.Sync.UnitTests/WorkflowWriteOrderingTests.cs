@@ -1,8 +1,6 @@
 // Copyright (C) Microsoft Corporation. All rights reserved.
 
-using Microsoft.Agents.Platform.Content.Abstractions;
 using Microsoft.CopilotStudio.Sync.Dataverse;
-using Moq;
 using System.Net;
 using System.Text;
 using Xunit;
@@ -144,14 +142,7 @@ public class WorkflowWriteOrderingTests
         return patchBody;
     }
 
-    private static SyncDataverseClient CreateClient(HttpMessageHandler handler)
-    {
-        var accessor = new Mock<IDataverseHttpClientAccessor>();
-        accessor.Setup(a => a.CreateClient()).Returns(new HttpClient(handler));
-        var client = new SyncDataverseClient(accessor.Object);
-        client.SetDataverseUrl(DataverseUrl);
-        return client;
-    }
+    private static SyncDataverseClient CreateClient(HttpMessageHandler handler) => DataverseTestClient.Create(handler, DataverseUrl);
 
     private sealed class StubHandler : HttpMessageHandler
     {

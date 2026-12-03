@@ -1,9 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
-using Microsoft.Agents.Platform.Content.Abstractions;
 using Microsoft.CopilotStudio.Sync.Dataverse;
-using Moq;
 using Xunit;
 
 namespace Microsoft.CopilotStudio.Sync.UnitTests.Copy;
@@ -164,12 +162,8 @@ public class CopyDataverseQueryTests
     private static (SyncDataverseClient Client, List<RecordedRequest> Requests) Create(Func<HttpRequestMessage, HttpResponseMessage> respond)
     {
         var requests = new List<RecordedRequest>();
-        var accessor = new Mock<IDataverseHttpClientAccessor>();
-        accessor.Setup(candidate => candidate.CreateClient()).Returns(new HttpClient(new RecordingHandler(requests, respond)));
-        var client = new SyncDataverseClient(accessor.Object);
-        client.SetDataverseUrl("https://test.crm.dynamics.com");
 
-        return (client, requests);
+        return (DataverseTestClient.Create(new RecordingHandler(requests, respond)), requests);
     }
 
     private sealed record RecordedRequest(string Uri);

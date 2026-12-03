@@ -51,7 +51,7 @@ internal sealed class DataverseRetryPolicy
 #endif
     }
 
-    public Task<HttpResponseMessage> SendAsync(HttpClient httpClient, Func<HttpRequestMessage> requestFactory, HttpCompletionOption completionOption, CancellationToken cancellationToken) => SendAsync(requestFactory, (request, attemptCancellation) => httpClient.SendAsync(request, completionOption, attemptCancellation), cancellationToken);
+    public Task<HttpResponseMessage> SendAsync(HttpClient httpClient, Func<HttpRequestMessage> requestFactory, HttpCompletionOption completionOption, CancellationToken cancellationToken, Func<CancellationToken, Task>? beforeEachAttempt = null) => SendAsync(requestFactory, (request, attemptCancellation) => SendAfterAsync(httpClient, request, completionOption, beforeEachAttempt, attemptCancellation), cancellationToken);
 
     public async Task<HttpResponseMessage> SendAsync(Func<HttpRequestMessage> requestFactory, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, CancellationToken cancellationToken)
     {
@@ -122,6 +122,16 @@ internal sealed class DataverseRetryPolicy
 #else
         request.Options.Set(new HttpRequestOptionsKey<bool>(SentUnderPolicyOption), true);
 #endif
+    }
+
+    private static async Task<HttpResponseMessage> SendAfterAsync(HttpClient httpClient, HttpRequestMessage request, HttpCompletionOption completionOption, Func<CancellationToken, Task>? beforeSending, CancellationToken cancellationToken)
+    {
+        if (beforeSending is not null)
+        {
+            await beforeSending(cancellationToken).ConfigureAwait(false);
+        }
+
+        return await httpClient.SendAsync(request, completionOption, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<RetryDecision> DecideAsync(HttpMethod method, HttpResponseMessage response, bool canBackOff, bool canWaitForConcurrentDelete, CancellationToken cancellationToken)

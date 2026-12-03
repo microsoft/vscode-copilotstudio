@@ -4,9 +4,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using Microsoft.Agents.ObjectModel;
-using Microsoft.Agents.Platform.Content.Abstractions;
 using Microsoft.CopilotStudio.Sync.Dataverse;
-using Moq;
 using Xunit;
 
 namespace Microsoft.CopilotStudio.Sync.UnitTests;
@@ -103,16 +101,7 @@ public class DataverseRetryPolicyTests
 
     private static HttpClient ThroughHandler(DataverseRetryPolicy policy, ScriptedHandler handler) => new(new DataverseRetryHandler(policy) { InnerHandler = handler });
 
-    private static SyncDataverseClient KnowledgeFileClient(ScriptedHandler handler)
-    {
-        var accessor = new Mock<IDataverseHttpClientAccessor>();
-        accessor.Setup(a => a.CreateClient()).Returns(new HttpClient(handler));
-
-        var client = new SyncDataverseClient(accessor.Object, "CopilotStudio.Sync", RecordingPolicy(new List<TimeSpan>()));
-        client.SetDataverseUrl("https://test.crm.dynamics.com");
-
-        return client;
-    }
+    private static SyncDataverseClient KnowledgeFileClient(ScriptedHandler handler) => DataverseTestClient.Create(handler);
 
     [Fact]
     public async Task SendAsync_WhenTheServiceIsBrieflyUnavailable_SucceedsOnTheSecondAttempt()
