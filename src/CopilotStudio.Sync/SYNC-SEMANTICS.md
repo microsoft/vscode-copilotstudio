@@ -138,6 +138,11 @@ the block holds both values between conflict markers.
   agent or a collection, keeps the full schema name as its file name
   (`topics/otherbot.topic.Shared.mcs.yml`). A file name that already contains its infix is read as
   a full schema name.
+- A schema name without its element's infix, as Copilot Studio gives some components, also keeps
+  the full schema name: a knowledge source named `{bot}.topic.Book2xlsx_…` is written as
+  `knowledge/{bot}.topic.Book2xlsx_….mcs.yml`, and a global variable named
+  `{bot}.GlobalVariableComponent.GlobalVar1` as
+  `variables/{bot}.GlobalVariableComponent.GlobalVar1.mcs.yml`.
 - Topics and global variables whose short name is `agent` or `settings` keep the full schema name,
   so they're never mistaken for root files (`topics/agent1.topic.agent.mcs.yml`).
 - A topic whose schema name ends in a locale (`Greeting.pt-BR`) is a translation and goes to
@@ -258,11 +263,16 @@ returned, never from local edits.
 | `.retarget-backup.json` | JSON array of `{ Path, Content }`, content in Base64 | The remote binding state captured by reattach; deleted when the retarget finishes. |
 | `.retarget-uploaded-environmentvariables.json` | JSON array of schema names | The environment variables uploaded during a retarget; deleted when the retarget finishes. |
 
-Workflow, prompt and connector files, `.readonly-components.json` and `.connections-cache.json` are
-written to a temporary `*.tmp` file that then replaces the target; every other file, including
-the cloud cache and component files, is overwritten in place. Knowledge downloads stage through
-`<file>.<random hex>.download.tmp` beside the file. None of the temporary files is meant to
-persist.
+Agent sync writes `workflow.json` and `metadata.yml` in `workflows/`, `prompt.json` and
+`metadata.yml` in `prompts/`, a custom connector's text files (`metadata.yml`,
+`openapidefinition.json`, `connectionparameters.json` and `policytemplateinstances.json`),
+`.readonly-components.json` and `.connections-cache.json` to a temporary `*.tmp` file that then
+replaces the target, so an interrupted write leaves the previous file whole. Every other file is
+overwritten in place, and an interrupted write can leave it truncated: the cloud cache, component
+files, a connector's `iconblob.png` (`WriteBytesIfChangedAsync`), and a standalone workflow
+project's `workflow.json` and `metadata.yml` (`StandaloneWorkflowSynchronizer`). Knowledge
+downloads stage through `<file>.<random hex>.download.tmp` beside the file. None of the temporary
+files is meant to persist.
 
 ---
 
@@ -345,16 +355,18 @@ A cloud flow that belongs to no agent can be cloned into a project of its own:
 
 ```
 <project>/
-├── workflow.sync.yaml                   standalone workflow marker
-├── agent.sync.yaml                      layout marker (layoutVersion: 1)
-├── workflows/<name>-<workflow id>/
-│   ├── workflow.json                    flow definition
-│   └── metadata.yml                     Dataverse workflow record
+├── workflow.sync.yaml                     standalone workflow marker
+├── agent.sync.yaml                        layout marker (layoutVersion: 1)
+├── workflows/
+│   └── <name>-<workflow id>/              the project's one flow
+│       ├── workflow.json                  flow definition
+│       └── metadata.yml                   Dataverse workflow record
 ├── infrastructure/
-│   └── connections/<logical name>.sync.yaml   connection references the flow uses
+│   └── connections/                       connection references the flow uses
+│       └── <logical name>.sync.yaml       one connection reference per file
 └── .mcs/
-    ├── conn.json                        environment binding, without an agent ID
-    └── botdefinition.json               the flow as the cloud last returned it
+    ├── conn.json                          environment binding, without an agent ID
+    └── botdefinition.json                 the flow as the cloud last returned it
 ```
 
 - `workflow.sync.yaml` is generic YAML holding `workflowProjectVersion: 1`. It marks the folder as

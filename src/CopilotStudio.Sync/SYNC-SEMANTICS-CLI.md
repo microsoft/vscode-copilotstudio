@@ -60,39 +60,61 @@ layoutVersion: 1
 
 ```
 <agent>/
-├── settings.mcs.yml                     agent identity and configuration (BotEntity)
-├── agent.sync.yaml                      layout marker (layoutVersion: 1)
-├── icon.png                             agent icon (when set)
-├── references.mcs.yml                   component collection references (when used)
-├── behaviors/                           skills
-│   ├── <skill folder>/                  one folder per inline skill (InlineAgentSkill)
-│   │   ├── skill.mcs.yml                skill anchor: identity and description
-│   │   ├── SKILL.md                     skill instructions
-│   │   ├── <file path>                  each other file of a packaged skill
-│   │   └── <file path>.mcs.yml          metadata sidecar for that file
-│   └── <name>.mcs.yml                   imported package skill (ImportedPackageSkill)
+├── settings.mcs.yml                       agent identity and configuration (BotEntity)
+├── agent.sync.yaml                        layout marker (layoutVersion: 1)
+├── icon.png                               agent icon (when set)
+├── references.mcs.yml                     component collection references (when used)
+├── behaviors/                             skills
+│   ├── <skill folder>/                    one folder per inline skill (InlineAgentSkill)
+│   │   ├── skill.mcs.yml                  skill anchor: identity and description
+│   │   ├── SKILL.md                       skill instructions
+│   │   ├── <file>                         a file of a packaged skill, such as text.md
+│   │   ├── <file>.mcs.yml                 metadata sidecar for that file
+│   │   └── <subfolder>/                   a folder of a packaged skill, such as scripts/
+│   │       ├── <file>                     a file in it, such as Get-UsWeather.ps1
+│   │       └── <file>.mcs.yml             metadata sidecar for that file
+│   └── <name>.mcs.yml                     imported package skill (ImportedPackageSkill)
 ├── capabilities/
-│   ├── tools/<name>.mcs.yml             tools and connected agents
-│   └── knowledge/
-│       ├── <name>.mcs.yml               knowledge sources
-│       └── files/
-│           ├── <name>.mcs.yml           uploaded knowledge file metadata
-│           └── <display name>           the uploaded knowledge file itself
-├── hooks/<name>.mcs.yml                 agent hooks (AgentHook)
+│   ├── tools/                             tools and connected agents
+│   │   └── <name>.mcs.yml
+│   └── knowledge/                         knowledge sources
+│       ├── <name>.mcs.yml
+│       └── files/                         uploaded knowledge files
+│           ├── <name>.mcs.yml             metadata of an uploaded file
+│           └── <display name>             the uploaded file itself
+├── hooks/                                 agent hooks (AgentHook)
+│   └── <name>.mcs.yml
 ├── infrastructure/
-│   └── connections/<logical name>.sync.yaml   one connection reference per file
-├── agents/<sub-agent folder>/           sub-agents
-├── settings/<name>.mcs.yml              bot settings components
-├── topics/ actions/ translations/       classic folders, holding cloud components of these
-│   variables/ entities/ trigger/        types (see "Folders shared with classic agents")
-│   skills/ custommetrics/ testcases/
-├── environmentvariables/<schema name>.mcs.yml
-├── workflows/<name>-<workflow id>/      workflow.json, metadata.yml
-├── prompts/<name>-<AI model id>/        prompt.json, metadata.yml
-├── connectors/<name>-<connector id>/    metadata.yml, openapidefinition.json,
-│                                        connectionparameters.json,
-│                                        policytemplateinstances.json, iconblob.png
-└── .mcs/                                hidden sync state (see SYNC-SEMANTICS.md)
+│   └── connections/                       connection references
+│       └── <logical name>.sync.yaml       one connection reference per file
+├── agents/                                sub-agents
+│   └── <sub-agent folder>/                one folder per sub-agent
+│       ├── agent.mcs.yml                  sub-agent (AgentDialog)
+│       └── <folder>/                      the sub-agent's own components, in the folders
+│           └── <name>.mcs.yml             shown here, such as capabilities/tools/
+├── settings/                              bot settings components
+│   └── <name>.mcs.yml
+├── environmentvariables/                  environment variable definitions
+│   └── <schema name>.mcs.yml
+├── workflows/                             cloud flows
+│   └── <name>-<workflow id>/              one folder per flow
+│       ├── workflow.json                  flow definition
+│       └── metadata.yml                   Dataverse workflow record
+├── prompts/                               AI Builder prompts
+│   └── <name>-<AI model id>/              one folder per prompt
+│       ├── prompt.json                    prompt definition
+│       └── metadata.yml                   Dataverse AI model record
+├── connectors/                            custom connectors
+│   └── <name>-<connector id>/             one folder per connector
+│       ├── metadata.yml                   connector record (JSON)
+│       ├── openapidefinition.json         OpenAPI definition (when present)
+│       ├── connectionparameters.json      connection parameters
+│       ├── policytemplateinstances.json   policy template instances
+│       └── iconblob.png                   connector icon (when present)
+├── <classic folder>/                      a cloud component type without a CLI rule keeps
+│   └── <name>.mcs.yml                     its classic folder, such as topics/ or actions/
+│                                          (see "Folders shared with classic agents")
+└── .mcs/                                  hidden sync state (see SYNC-SEMANTICS.md)
 ```
 
 A real example: the `FoodLogger` test fixture cloned by this library (an inline skill, three
@@ -142,7 +164,7 @@ An inline skill (`InlineAgentSkill`, schema name `{bot}.skill.{name}`) is a fold
 |---|---|---|
 | `behaviors/<folder>/skill.mcs.yml` | agent YAML, `kind: InlineAgentSkill` | The skill's anchor. Its `mcs.metadata` holds `componentName` (display name), `description` and `schemaName`, plus `bundle` and `manifestSchemaName` for a packaged skill. The skill's text isn't stored here. |
 | `behaviors/<folder>/SKILL.md` | Markdown with YAML front matter | The skill's instructions. For a single-file skill this text is the skill's `content`; for a packaged skill it's uploaded as the skill's manifest file. |
-| `behaviors/<folder>/<file path>` | any | Each other file of a packaged skill: a `FileAttachmentComponent` parented to the skill, whose display name is the path inside the folder, such as `scripts/Get-UsWeather.ps1`. |
+| `behaviors/<folder>/<file path>` | any | Each other file of a packaged skill: a `FileAttachmentComponent` parented to the skill, whose display name is the path inside the folder. That path can include subfolders, which are real folders on disk: `scripts/Get-UsWeather.ps1` is `behaviors/<folder>/scripts/Get-UsWeather.ps1`. |
 | `behaviors/<folder>/<file path>.mcs.yml` | agent YAML, `kind: FileAttachmentComponentMetadata` | The sidecar for that file: `componentName` (the path inside the folder) and `schemaName` (`{bot}.file.…`). `SKILL.md` has no sidecar; the anchor's `manifestSchemaName` names it. |
 | `behaviors/<name>.mcs.yml` | agent YAML | An imported package skill (`ImportedPackageSkill`), a single file. |
 
@@ -231,9 +253,10 @@ kind: FileAttachmentComponentMetadata
   changes are found by a SHA-256 hash against `.mcs/.knowledge-sync.json`.
 - **Adding a file.** Drop it into `capabilities/knowledge/files/`. The next push creates its
   metadata file and uploads it. Files over 125 MB are skipped.
-- **Deleting.** Deleting the metadata file (and the file) deletes the knowledge file on push. If
-  Copilot Studio deletes a file that was edited locally, pull keeps the edit as a new local file by
-  default.
+- **Deleting.** Deleting both the metadata file and the file deletes the knowledge file on push.
+  Deleting only the metadata file isn't enough: the next push picks up the file left behind as a
+  new knowledge file and writes its metadata again. If Copilot Studio deletes a file that was
+  edited locally, pull keeps the edit as a new local file by default.
 
 ## Connection references — `infrastructure/connections/`
 

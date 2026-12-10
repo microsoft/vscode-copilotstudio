@@ -19,47 +19,64 @@
 
 ```
 <agent>/
-├── agent.mcs.yml                        agent instructions and orchestration (GptComponent)
-├── settings.mcs.yml                     agent identity and settings (BotEntity)
-├── icon.png                             agent icon (when set)
-├── connectionreferences.mcs.yml         connection references (when any)
-├── references.mcs.yml                   component collection references (when used)
-├── topics/<name>.mcs.yml                topics (AdaptiveDialog)
-├── actions/<name>.mcs.yml               actions (TaskDialog)
-├── agents/
-│   ├── <sub-agent folder>/
-│   │   ├── agent.mcs.yml                sub-agent (AgentDialog)
-│   │   └── <component path>             the sub-agent's own components
-│   └── <name>.mcs.yml                   connected agents
-├── tools/<name>.mcs.yml                 tools (ConnectorTool, McpTool, WorkflowTool, …)
-├── hooks/<name>.mcs.yml                 agent hooks (AgentHook)
-├── skills/<name>.mcs.yml                Bot Framework skills and agent skills
-├── knowledge/
-│   ├── <name>.mcs.yml                   knowledge sources
-│   └── files/
-│       ├── <name>.mcs.yml               uploaded knowledge file metadata
-│       └── <display name>               the uploaded knowledge file itself
-├── variables/<name>.mcs.yml             global variables
-├── settings/<name>.mcs.yml              bot settings components
-├── entities/<name>.mcs.yml              custom entities
-├── trigger/<name>.mcs.yml               external trigger configurations
-├── translations/<name>.<locale>.mcs.yml localized topics and component text
-├── custommetrics/<name>.mcs.yml         custom metric definitions
-├── testcases/<name>.mcs.yml             test cases
-├── environmentvariables/<schema name>.mcs.yml   environment variable definitions
-├── workflows/<name>-<workflow id>/
-│   ├── workflow.json                    cloud flow definition
-│   └── metadata.yml                     Dataverse workflow record
-├── prompts/<name>-<AI model id>/
-│   ├── prompt.json                      AI Builder prompt definition
-│   └── metadata.yml                     Dataverse AI model record
-├── connectors/<name>-<connector id>/
-│   ├── metadata.yml                     connector record (JSON)
-│   ├── openapidefinition.json           OpenAPI definition (when present)
-│   ├── connectionparameters.json        connection parameters
-│   ├── policytemplateinstances.json     policy template instances
-│   └── iconblob.png                     connector icon (when present)
-└── .mcs/                                hidden sync state (see SYNC-SEMANTICS.md)
+├── agent.mcs.yml                          agent instructions and orchestration (GptComponent)
+├── settings.mcs.yml                       agent identity and settings (BotEntity)
+├── icon.png                               agent icon (when set)
+├── connectionreferences.mcs.yml           connection references (when any)
+├── references.mcs.yml                     component collection references (when used)
+├── topics/                                topics (AdaptiveDialog)
+│   └── <name>.mcs.yml
+├── actions/                               actions (TaskDialog)
+│   └── <name>.mcs.yml
+├── agents/                                sub-agents and connected agents
+│   ├── <sub-agent folder>/                one folder per sub-agent
+│   │   ├── agent.mcs.yml                  sub-agent (AgentDialog)
+│   │   └── <folder>/                      the sub-agent's own components, in the folders
+│   │       └── <name>.mcs.yml             shown here, such as actions/ or knowledge/
+│   └── <name>.mcs.yml                     connected agent
+├── tools/                                 tools (ConnectorTool, McpTool, WorkflowTool, …)
+│   └── <name>.mcs.yml
+├── hooks/                                 agent hooks (AgentHook)
+│   └── <name>.mcs.yml
+├── skills/                                Bot Framework skills and agent skills
+│   └── <name>.mcs.yml
+├── knowledge/                             knowledge sources
+│   ├── <name>.mcs.yml
+│   └── files/                             uploaded knowledge files
+│       ├── <name>.mcs.yml                 metadata of an uploaded file
+│       └── <display name>                 the uploaded file itself
+├── variables/                             global variables
+│   └── <name>.mcs.yml
+├── settings/                              bot settings components
+│   └── <name>.mcs.yml
+├── entities/                              custom entities
+│   └── <name>.mcs.yml
+├── trigger/                               external trigger configurations
+│   └── <name>.mcs.yml
+├── translations/                          localized topics and component text
+│   └── <name>.<locale>.mcs.yml
+├── custommetrics/                         custom metric definitions
+│   └── <name>.mcs.yml
+├── testcases/                             test cases
+│   └── <name>.mcs.yml
+├── environmentvariables/                  environment variable definitions
+│   └── <schema name>.mcs.yml
+├── workflows/                             cloud flows
+│   └── <name>-<workflow id>/              one folder per flow
+│       ├── workflow.json                  flow definition
+│       └── metadata.yml                   Dataverse workflow record
+├── prompts/                               AI Builder prompts
+│   └── <name>-<AI model id>/              one folder per prompt
+│       ├── prompt.json                    prompt definition
+│       └── metadata.yml                   Dataverse AI model record
+├── connectors/                            custom connectors
+│   └── <name>-<connector id>/             one folder per connector
+│       ├── metadata.yml                   connector record (JSON)
+│       ├── openapidefinition.json         OpenAPI definition (when present)
+│       ├── connectionparameters.json      connection parameters
+│       ├── policytemplateinstances.json   policy template instances
+│       └── iconblob.png                   connector icon (when present)
+└── .mcs/                                  hidden sync state (see SYNC-SEMANTICS.md)
 ```
 
 Folders appear only when the agent has something to put in them. A sub-agent folder repeats the
@@ -72,11 +89,15 @@ A component collection gets its own workspace, cloned as a sibling of the agents
 
 ```
 <collection>/
-├── collection.mcs.yml                   collection metadata (BotComponentCollection)
-├── topics/  actions/  knowledge/  …     the collection's components, in the classic folders
-├── workflows/  prompts/  connectors/    the collection's flows, prompts and connectors
-├── environmentvariables/                variables the collection owns or its components reference
-└── .mcs/                                hidden sync state
+├── collection.mcs.yml                     collection metadata (BotComponentCollection)
+├── <folder>/                              the collection's components, in the classic
+│   └── <name>.mcs.yml                     folders above, such as topics/ or knowledge/
+├── workflows/                             the collection's cloud flows, as for an agent
+├── prompts/                               the collection's AI Builder prompts, as for an agent
+├── connectors/                            the collection's custom connectors, as for an agent
+├── environmentvariables/                  variables the collection owns or its components
+│   └── <schema name>.mcs.yml              reference
+└── .mcs/                                  hidden sync state
 ```
 
 A collection has no `BotEntity`, so it always uses the classic projection, even when a CLI agent
@@ -175,8 +196,11 @@ which can include subfolders.
 - A new file dropped into `knowledge/files/` (or a sub-agent's `knowledge/files/`) gets a metadata
   file and is uploaded on the next push. Changed files are found by SHA-256 against
   `.mcs/.knowledge-sync.json` and uploaded again.
-- Deleting the metadata file deletes the knowledge file on push. If Copilot Studio deletes a file
-  that was edited locally, pull keeps the edit as a new local file by default.
+- In an agent workspace, deleting both the metadata file and the file deletes the knowledge file
+  on push. Deleting only the metadata file isn't enough: the next push picks up the file left
+  behind as a new knowledge file and writes its metadata again. A component collection workspace
+  never deletes an uploaded knowledge file on push. If Copilot Studio deletes a file that was
+  edited locally, pull keeps the edit as a new local file by default.
 - Pull merges description edits; file contents aren't merged.
 
 ## Environment variables — `environmentvariables/`
@@ -204,7 +228,7 @@ identity, and a folder renamed in Copilot Studio is moved on pull.
 | File | Content |
 |---|---|
 | `workflow.json` | The flow definition (Dataverse `clientdata`), pretty-printed JSON. |
-| `metadata.yml` | The Dataverse workflow record: `workflowid`, `name`, `description`, `statecode`, `statuscode`, `category`, `type`, `modernflowtype`, `primaryentity`, `jsonfilename` and the other workflow columns. |
+| `metadata.yml` | The Dataverse workflow record, under camel-cased keys rather than the Dataverse column names: `workflowId`, `name`, `description`, `stateCode`, `statusCode`, `category`, `type`, `modernFlowType`, `primaryEntity`, `jsonFileName`, `connectionReferences` and the other workflow columns. Sync reads it strictly: a key it doesn't know, such as the column name `statecode`, makes the workspace invalid and blocks the push. |
 
 - Clone and pull fetch flows from Dataverse, not the component set, and remove the folder of a flow
   deleted in the cloud. Agent sync writes both files with a UTF-8 byte order mark.
@@ -220,7 +244,7 @@ Each prompt the agent uses is a folder `prompts/{name}-{AI model id}/`:
 | File | Content |
 |---|---|
 | `prompt.json` | The prompt definition (the AI model's custom configuration). |
-| `metadata.yml` | The Dataverse AI model record: `aimodelid`, `name`, `templateid`. |
+| `metadata.yml` | The Dataverse AI model record, under camel-cased keys: `aIModelId`, `name` and `templateId`. Keys are case-sensitive and unknown keys are ignored, so a value under a misspelled key such as `templateid` is lost. |
 
 Clone and pull write the prompts any of the agent's components reference by `aIModelId` (all of
 the agent's prompts when none do) and delete the folders of prompts that weren't returned. Push
