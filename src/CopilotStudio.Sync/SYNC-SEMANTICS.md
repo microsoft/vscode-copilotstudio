@@ -1,57 +1,154 @@
 # Sync Semantics Reference
 
-> Definitive reference for how each entity type behaves on clone, push, and pull
-> in the `CopilotStudio.Sync` shared library.
+> How the `CopilotStudio.Sync` library lays a Copilot Studio agent out on disk and keeps it in
+> step with the cloud: workspace kinds, file types, naming, the clone, pull and push pipeline,
+> hidden state, read-only components, change detection, and merge. The folder-by-folder file
+> inventories are split by agent shape.
 >
-> Source of truth: the `CopilotStudio.Sync` library source code in this directory, cross-checked
-> against the project's QA boundary map (19 entity types) and per-entity-type live-test findings
-> (maintained outside this repository).
-
----
-
-## How to read this document
-
-Each entity type gets a section describing three things: where it lives on disk,
-how it gets there, and what happens when you push it back. If a flow has a known
-behavioral boundary (server silently rejects the change, for instance), the
-boundary is stated inline with the flow description — not in a footnote, not in
-a caveat appendix.
-
-The audience is a developer who is intelligent but not yet familiar with this
-codebase. If you already know how `PvaComponentChangeSet` works, the per-type
-sections will be fast reading. If you don't, start with the operations overview.
+> Source of truth is the code in this directory and in `CopilotStudio.McsCore`. Update these
+> documents in the same change as the behavior they describe (see
+> [Keeping these documents current](#keeping-these-documents-current)).
 
 ---
 
 ## Document map
 
-The on-disk layout and per-entity-type disk paths are **keyed on `AuthoringShape`** (TDD D19/D20).
-Classic and CLI agents share **most** of the sync mechanics and differ mainly in *where* files live.
-The one mechanics exception is **connection references**: for CLI they are a per-reference
-`.sync.yaml` overlay that participates in the push/pull diff (overlay-on-read, directional delete
-detection D32, atomic write ordering D33), whereas the classic flat `connectionreferences.mcs.yml`
-is rewritten from the definition and not diffed the same way (see the CLI doc). To avoid one
-document straddling both shapes, the layout / entity reference is split by shape:
+| Document | Covers |
+|---|---|
+| This file | The shared mechanics: workspace kinds, the tools that share the layout (VS Code extension, pac, msagent), file types, `mcs.metadata`, naming, operations, `.mcs/` hidden state, read-only components, change detection, merge and conflicts, and standalone workflow projects. |
+| [SYNC-SEMANTICS-CLI.md](./SYNC-SEMANTICS-CLI.md) | The complete CLI agent layout: `settings.mcs.yml` as identity, the `agent.sync.yaml` marker, `behaviors/`, `capabilities/`, `hooks/` and `infrastructure/connections/`. |
+| [SYNC-SEMANTICS-CLASSIC.md](./SYNC-SEMANTICS-CLASSIC.md) | The classic agent and component collection layout, with a per-element reference. |
 
-- **[Classic layout & entity reference](./SYNC-SEMANTICS-CLASSIC.md)** — `AuthoringShape.Classic`
-  (`agent.mcs.yml`, `connectionreferences.mcs.yml`, `knowledge/`, `actions/`, `skills/`, …),
-  byte-identical to the historical layout.
-- **[CLI-layered layout & entity reference](./SYNC-SEMANTICS-CLI.md)** — `AuthoringShape.CliCopilot`
-  (the three-layer `behaviors/` · `capabilities/` · `infrastructure/` layout, `settings.mcs.yml`
-  as identity, the `agent.sync.yaml` marker, and the `.sync.yaml` connection overlay).
+Classic and CLI agents share most of the sync mechanics and differ mainly in where files live. The
+disk path of each element is keyed on the agent's `AuthoringShape`: the CLI rules
+(`LspProjection.CliRules`) are consulted only for CLI agents, so the classic layout stays
+byte-identical. A few mechanics also differ for CLI agents: connection references are one
+`.sync.yaml` file per reference and are diffed on push and pull (the classic
+`connectionreferences.mcs.yml` is rewritten from the definition and not diffed); new local files
+are picked up only in the CLI folders; skill folders become skills; `settings.mcs.yml` must keep
+the cloud's schema name; and clone writes no default `agent.mcs.yml`. The
+[CLI reference](./SYNC-SEMANTICS-CLI.md#classic-and-cli-differences) lists them.
 
-Shape is derived from `settings.mcs.yml` content by `AgentClassifier` (typed `AgentSettings`
-presence, with a template-prefix fallback — see the CLI doc; D19/D25); the `agent.sync.yaml` marker
-declares the workspace **layout** (D29), not identity. Location is shape-keyed — *not* a one-way classic→CLI conversion; classic stays
-byte-identical.
+---
 
-The per-entity-type sections (the "three things: where it lives, how it gets there, what push does"
-format) live in the two shape docs above. **This file holds the shape-neutral mechanics shared by
-both shapes**: the operations pipeline, hidden state (`.mcs/`), reusable/managed-component
-filtering, change detection (except the CLI connection-reference diff — see the CLI doc), and pac
-parity gaps. Where the pipeline below shows concrete filenames
-it uses the classic layout; see the CLI doc for CLI paths and the marker / connection-overlay /
-atomic-write divergences.
+## Workspace kinds
+
+| Kind | Recognized by | Layout |
+|---|---|---|
+| Classic agent | `settings.mcs.yml` whose entity has no `agentSettings` and no `cliagent-` template | [classic](./SYNC-SEMANTICS-CLASSIC.md) |
+| CLI agent | `settings.mcs.yml` whose entity has `agentSettings` or a `cliagent-` template | [CLI](./SYNC-SEMANTICS-CLI.md) |
+| Component collection | `collection.mcs.yml` | the classic folders, since a collection has no entity |
+| Standalone workflow project | `workflow.sync.yaml` | [below](#standalone-workflow-projects) |
+
+`settings.mcs.yml`, `agent.mcs.yml` or `collection.mcs.yml` (or their `.mcs.yaml` forms) at the
+root make a folder an agent or collection project, which takes precedence over
+`workflow.sync.yaml` (`WorkspaceClassifier`). How the shape is read from the entity is described
+in the [CLI reference](./SYNC-SEMANTICS-CLI.md#how-a-cli-agent-is-detected). Push and reattach
+refuse a workspace whose shape isn't recognized (`AuthoringSupportGate`); clone and pull stay
+available.
+
+---
+
+## Tools that share this layout
+
+The VS Code extension, the pac CLI and msagent all read and write agent workspaces in this
+layout, so a workspace cloned by one tool can be pulled and pushed by another. In the extension,
+clone is the Clone Agent command and pull and push are Get and Apply in the Agent Changes view.
+The extension's real-tenant interop suite, under
+`src/vscode-extensions/microsoft-powerplatformlang-extension/client/src/tests/ui/`, drives pac and
+msagent with these commands (`lib/external.ts`):
+
+```
+pac copilot clone --bot <agent id> --environment <environment id> --output-dir <folder> --display-name <name>
+pac copilot pull --project-dir <folder>
+pac copilot push --project-dir <folder>
+
+msagent agent create --agent-type MCSAgent --project <folder> --environment-id <environment id> --mcs-clone-agent-id <agent id> --mcs-clone-environment-id <environment id> --non-interactive
+msagent agent pull --project <folder> --non-interactive
+msagent agent deploy --project <folder> [--deployment-name <name>] --overwrite --non-interactive
+```
+
+- msagent has to adopt a workspace it didn't create before it can sync it:
+  `msagent agent init --agent-type MCSAgent --agent-name <name> --mcs-agent-source <folder> --non-interactive`,
+  then `msagent deployment create --project <folder> --deployment-name <name> --deployment-type dev --non-interactive`.
+  pac needs no adoption step.
+- pac and msagent can leave `.mcs/conn.json` fields unset that the extension needs, and the
+  extension can't sync such a workspace until they're filled. The interop suite copies them from
+  a workspace the extension cloned (`repairExternalConnection`).
+- All three write no files for components this version can't read, record them in
+  `.mcs/.readonly-components.json`, and leave them in the cloud (see
+  [Cache-only components](#cache-only-components)).
+- A cloud cache written by a newer version of any of the three can stop an older one; see
+  "Unreadable cloud cache" under [Cache-only components](#cache-only-components).
+
+The interop suite (`npm run test:ui:interop`, `scenarios/groupC.test.ts`) runs each scenario for a
+classic agent and a CLI agent; standalone workflow projects aren't covered:
+
+| Scenario | Journey |
+|---|---|
+| C-01 | cloned by pac, pulled and pushed by VS Code |
+| C-02 | cloned by msagent, pulled and pushed by VS Code |
+| C-03 | cloned by VS Code, pulled and pushed by msagent |
+| C-04 | cloned by VS Code, pulled and pushed by pac |
+| C-05 | legacy and newer-kind components stay read-only in VS Code, pac and msagent |
+
+---
+
+## File types
+
+| File | Format | Used by | Meaning |
+|---|---|---|---|
+| `*.mcs.yml` | YAML read and written by the ObjectModel serializer (`CodeSerializer`), after `McsYamlValidator` rejects malformed files | sync, language server | An agent file: a component (with a `kind`), the agent entity (`settings.mcs.yml`), a collection, collection or connection references, or an environment variable. The language server also accepts `.mcs.yaml`. |
+| `*.sync.yaml` | generic YAML, never parsed as an agent file | sync | A sync overlay: `agent.sync.yaml` (layout marker), `workflow.sync.yaml` (standalone workflow marker) or `infrastructure/connections/*.sync.yaml` (connection references). |
+| `SKILL.md` | Markdown with YAML front matter | sync | A CLI skill's instructions. |
+| `workflow.json` | JSON | sync | A cloud flow definition. |
+| `prompt.json` | JSON | sync | An AI Builder prompt definition. |
+| `metadata.yml` | YAML; JSON for connectors | sync | The Dataverse record of the flow, prompt or connector beside it. |
+| `openapidefinition.json`, `connectionparameters.json`, `policytemplateinstances.json`, `iconblob.png` | JSON, PNG | sync | The parts of a custom connector. |
+| `icon.png` | PNG | sync, language server | The agent icon. |
+| knowledge and skill files | any | sync | Uploaded file content, named by its display name. |
+| `.mcs/*` | JSON, YAML, text | sync | [Hidden sync state](#hidden-state-mcs). |
+| `*.fx1` | Power Fx | language server | Power Fx documents opened for editing; never synced. |
+| other `*.yml` and `*.yaml` | YAML | language server | Generic YAML editing support; never synced. |
+
+### The `mcs.metadata` header
+
+A component file can start with an `mcs.metadata` block that carries what the component row
+stores outside its YAML body:
+
+| Key | Meaning |
+|---|---|
+| `componentName` | The display name. |
+| `description` | The description. |
+| `schemaName` | The schema name. Written for files under `behaviors/` and for sub-agent `agent.mcs.yml` files, where it ties the file to its component wherever the file sits. |
+| `bundle` | A packaged CLI skill's bundle schema name. |
+| `manifestSchemaName` | The schema name of a packaged CLI skill's `SKILL.md`. |
+
+The block is stripped before content is compared or uploaded (`WithoutMcsMetadata`); display name
+and description are compared on their own. When pull can't merge a display name or description,
+the block holds both values between conflict markers.
+
+### Naming: schema names and paths
+
+- A component's schema name is `{agent schema name}{infix}{short name}` and its file is
+  `{sub-agent folder}{folder}{short name}.mcs.yml`. The shape documents list each element's
+  infix and folder. Reading a file reverses this: the folder and `kind` give the element type,
+  which gives the infix.
+- A schema name that doesn't start with the agent's schema name, such as a component from another
+  agent or a collection, keeps the full schema name as its file name
+  (`topics/otherbot.topic.Shared.mcs.yml`). A file name that already contains its infix is read as
+  a full schema name.
+- Topics and global variables whose short name is `agent` or `settings` keep the full schema name,
+  so they're never mistaken for root files (`topics/agent1.topic.agent.mcs.yml`).
+- A topic whose schema name ends in a locale (`Greeting.pt-BR`) is a translation and goes to
+  `translations/`. Earlier versions also wrote other dialog kinds, such as tools and hooks, into
+  `translations/`; the next sync that writes the workspace moves them to their current path
+  (`TranslationsFolderMigration`).
+- Sub-agent and CLI skill folders are named from display names and are sticky; see the shape
+  documents.
+- Flow, prompt and connector folders are `{name}-{ID}`: a path-safe form of the record's name and
+  its GUID, which is the identity. A flow or prompt renamed in Copilot Studio has its folder moved
+  on pull; a connector keeps its folder.
 
 ---
 
@@ -59,57 +156,113 @@ atomic-write divergences.
 
 ### Clone
 
-Entry point: `CloneChangesAsync` (single agent) or `CloneAllAssetsAsync` (agent + component collections).
+Entry points: `CloneChangesAsync` (one agent or collection) and `CloneAllAssetsAsync` (an agent and
+its component collections, each in its own folder).
 
-1. Call Island Control Plane `GetComponentsAsync` with `changeToken: null` to get the full component set.
-2. Apply the changeset to an empty `BotDefinition` or `BotComponentCollectionDefinition`.
-3. Write hidden state: `.mcs/botdefinition.json` (cloud cache), `.mcs/changetoken.txt`, `.mcs/conn.json`, `.mcs/.gitignore`.
-4. Write workspace files: `settings.mcs.yml`, `icon.png`, `agent.mcs.yml`, `connectionreferences.mcs.yml`, `references.mcs.yml`, all component `.mcs.yml` files, environment variables, and workflows.
-5. If no `GptComponentMetadata` component exists in the changeset (newly created agent with no metadata), write a default empty `agent.mcs.yml`.
-6. For multi-asset clones: second pass calls `ApplyTouchupsAsync` to resolve cross-workspace relative paths in `references.mcs.yml`.
+1. Fetch the agent's flows from Dataverse and write `workflows/` (`GetWorkflowsAsync`). Flows
+   aren't part of the Island control plane component set.
+2. Get the full component set from the Island control plane (`GetComponentsAsync` with no change
+   token) and apply it to an empty `BotDefinition` or `BotComponentCollectionDefinition`.
+3. Fetch the AI prompts the components reference by `aIModelId` (all of the agent's prompts when
+   none do), write `prompts/`, and delete the folders of prompts that weren't returned.
+4. Write `.mcs/.gitignore`, the cloud cache `.mcs/botdefinition.json` and `.mcs/changetoken.txt`.
+5. Write the workspace: `settings.mcs.yml` and `icon.png` (plus `agent.sync.yaml` for a CLI agent)
+   or `collection.mcs.yml`; the connection references; `references.mcs.yml`; every component file;
+   and the environment variables. Then record read-only components and the references baseline,
+   and write `connectors/`.
+6. Download the uploaded knowledge files.
+7. For a classic agent without a `GptComponent`, write an empty `agent.mcs.yml`.
+8. For a multi-asset clone, `ApplyTouchupsAsync` replaces each collection's schema name in
+   `references.mcs.yml` with the relative path to its sibling workspace.
 
-Workflows are fetched from Dataverse separately (`GetWorkflowsAsync`) because they are not part of the Island Control Plane component set. Each workflow produces a `workflows/{name}-{guid}/` directory containing `metadata.yml` and `workflow.json`.
+The host saves `.mcs/conn.json` with `SaveSyncInfoAsync`.
 
 ### Pull
 
 Entry point: `PullExistingChangesAsync`.
 
-1. Fetch workflows from Dataverse and merge into the definition.
-2. Compute local changes (workspace files vs cloud cache) and remote changes (Island CP with change token).
-3. Detect conflicts: components edited both locally and remotely (matching schema names).
-4. For each conflict, perform a 3-way merge:
-   - YAML content: structural diff/merge via `DiffFinder`/`MergeOutput` with whitespace-insensitive comparison.
-   - DisplayName/Description metadata: if local unchanged from original → use remote; if remote unchanged → use local; if both changed → remote wins.
-5. Handle BotEntity conflict separately: 3-way merge on settings YAML, then restore non-settings properties (including `IconBase64`) from the remote entity.
-6. Filter out components structurally identical to the pre-pull cloud cache snapshot. This prevents silently overwriting local edits when the server returns a full component set instead of just deltas.
-7. Download knowledge files (file attachments) from blob storage, max 5 parallel.
-8. Update cloud cache, write new change token, write workspace files.
+1. Read the cloud cache and get the remote changes since `.mcs/changetoken.txt`.
+2. Find uploaded knowledge files the cloud deleted after they were edited locally. By default
+   they're kept as new local files; discarding them needs approval.
+3. Fetch the flows, write `workflows/`, and remove the folders of flows deleted in the cloud.
+4. Compute the local changes (workspace against cloud cache) and the remote changes.
+5. Fetch the AI prompts referenced by the cached components with the remote changes applied, as
+   clone does, and write `prompts/`.
+6. Merge the two sides three ways (see [Merge and conflicts](#merge-and-conflicts)), then drop
+   components identical to the pre-pull cache, so a server that returns the full component set
+   instead of a delta can't overwrite local edits.
+7. Download changed knowledge files, 5 at a time.
+8. Write the workspace as clone does, including layout migrations and deletes, and write each
+   conflicted file with conflict markers.
+9. Write the new cloud cache, the read-only record and the change token, then `connectors/`.
 
 ### Push
 
-Entry point: `PushChangesetAsync`.
+The language server's push (`SyncPushHandler`) runs these steps:
 
-1. Call Island Control Plane `SaveChangesAsync` with the local changeset. This is atomic: the server receives inserts/updates/deletes and returns confirmation changes with new version numbers and a new change token.
-2. Write updated workspace files from the returned changeset, then update the cloud cache and write the change token, so a failure while writing files leaves the cloud cache as it was.
-3. Upload knowledge files (file attachments) to blob storage, max 5 parallel.
+1. Check that the shape is recognized (`AuthoringSupportGate`) and that the workspace is valid. A
+   file that can't be read, including one with unresolved conflict markers, blocks the push.
+2. Push the custom connectors edited since the last sync (`PushCustomConnectorsAsync`), then create
+   the connection references the environment doesn't have yet (`ProvisionConnectionReferencesAsync`).
+3. Upload changed flows (`UpsertWorkflowForAgentAsync`) and AI prompts
+   (`UpsertAIPromptsForAgentAsync`).
+4. Push the components (`PushLocalChangesAsync`): detect new local skills and knowledge files,
+   compute the local changes, and send them to the Island control plane in one atomic save
+   (`SaveChangesAsync`). The response confirms each change with its new version and a new change
+   token. Sync writes the returned components to the workspace first, then the cloud cache, the
+   read-only record and the change token, so a failure while writing files leaves the cache as it
+   was. Components whose parent is created in the same push go in a later pass, and a concurrency
+   conflict is retried after a refresh.
 
-Workflows are pushed separately via `UpsertWorkflowForAgentAsync`, which reads each `workflows/{name}-{guid}/` folder and calls `UpdateWorkflowAsync` per workflow.
+Knowledge file contents are uploaded separately (`UploadKnowledgeFilesAsync`, 5 at a time, up to
+125 MB each); the extension calls it right after push. A component collection uploads them as part
+of the push.
+
+### Reattach and retarget
+
+Reattach binds a workspace to an agent in a chosen environment, creating the agent when needed,
+and writes `.mcs/conn.json`. When the workspace was bound elsewhere (a retarget), it first captures
+the remote binding state (the `.mcs/` sync files, `conn.json`, workflow `metadata.yml` files and
+environment variable files), deletes the `.mcs/` sync files, and saves the capture to
+`.mcs/.retarget-backup.json`; otherwise it only clears the connector, prompt, knowledge and
+environment variable baselines (`ClearComponentSyncBaselines`). It then pushes connectors,
+connection references, flows and prompts, and rebuilds the cloud cache from the target. The client
+follows with a push; if that push fails, `FinalizeRetarget` restores the capture, and either way it
+deletes the backup.
 
 ---
 
 ## Hidden state (`.mcs/`)
 
-The `.mcs/` directory is the sync system's internal bookkeeping. It is gitignored (`.mcs/.gitignore` contains `*`).
+The `.mcs/` folder is the sync system's bookkeeping. `.mcs/.gitignore` contains `*`, so git
+ignores the whole folder. Files that describe the cloud are written only from what the cloud
+returned, never from local edits.
 
-**`conn.json`** — `AgentSyncInfo`: Dataverse endpoint URL, environment ID, account info, agent or component collection ID, solution versions, and (optionally) the Island Control Plane management endpoint. Written once on clone; read on every sync operation.
+| File | Format | Holds |
+|---|---|---|
+| `conn.json` | JSON (`AgentSyncInfo`) | The Dataverse endpoint, environment ID and display name, account, agent or collection ID, solution versions, and optionally the Island management endpoint and authoring shape. The host writes it on clone, reattach and standalone workflow download (`SaveSyncInfoAsync`); every operation reads it, and without it sync asks for a new clone or reattach. |
+| `.gitignore` | text | `*`. |
+| `botdefinition.json` | JSON (`DefinitionBase`) | The cloud cache: the agent or collection as the cloud last returned it, with components, flows, connection references, environment variables and AI model definitions. It's the base of every three-way merge and local change check, and it's updated after every clone, pull and push. |
+| `botdefinition.yml` | YAML | The cloud cache in its old format, read only when `botdefinition.json` is missing; never written. |
+| `changetoken.txt` | text | The Island control plane delta token. Pull sends it to get only what changed since; clone sends none. |
+| `.readonly-components.json` | JSON map: component ID → schema name | The components this version can't read; see [Cache-only components](#cache-only-components). |
+| `.references-cache.yml` | YAML | The component collection references as of the last sync, so editing `references.mcs.yml` shows as a local change. Deleted when the agent references no collections. |
+| `.connections-cache.json` | JSON (`ConnectionsCacheFile`) | The connection management view: each connection reference with its connector, bound connection, candidate connections and usages, and each flow's state. |
+| `.connectors-sync.json` | JSON map: connector ID → SHA-256 | Each custom connector's content as last synced, to find local edits in `connectors/`. |
+| `.connectors-download.json` | JSON map: connector ID → version | The version of each custom connector last downloaded, to find remote edits. |
+| `.connectors-cache.json` | JSON map: file schema name → content | The cloud copy of each custom connector file, for diffs and conflict checks. |
+| `.aiprompts-sync.json` | JSON map: AI model ID → SHA-256 | Each prompt's files as last synced, to find local edits in `prompts/`. |
+| `.aiprompts-cache.json` | JSON map: file schema name → content | The cloud copy of each prompt file. |
+| `.knowledge-sync.json` | JSON map: knowledge file component ID → SHA-256 | Each uploaded knowledge file as last downloaded or uploaded, to find files to upload. |
+| `.environmentvariables-sync.json` | JSON map: schema name → definition ID | The owned environment variables last written, so a deleted file (which deletes the variable on push) can be told apart from one never written. |
+| `.retarget-backup.json` | JSON array of `{ Path, Content }`, content in Base64 | The remote binding state captured by reattach; deleted when the retarget finishes. |
+| `.retarget-uploaded-environmentvariables.json` | JSON array of schema names | The environment variables uploaded during a retarget; deleted when the retarget finishes. |
 
-**`botdefinition.json`** — Cloud cache: the full `DefinitionBase` (including all components, flows, connection references, environment variables) serialized as JSON at the last sync point. Used as the "original" in 3-way merge and as the baseline for local change detection. Updated after every clone, push, and pull.
-
-**`changetoken.txt`** — Opaque delta sync token from the Island Control Plane. Passed to `GetComponentsAsync` to receive only components that changed since the token was issued. A null token requests the full component set (used on clone).
-
-**`.readonly-components.json`** — Read-only record: the IDs and schema names of cloud cache components this version can't read (see Cache-only components). Rewritten from the cloud cache on clone and pull only, and removed when no such component remains. It's written to a temporary file that then replaces the record, so it's never left half written, and a failed write fails the clone or pull. Retarget clears and restores it together with the cloud cache, so a failed retarget rolls both back.
-
-**Legacy migration**: If `botdefinition.json` does not exist but `botdefinition.yml` does (old YAML format), `ReadCloudCacheSnapshot` reads the YAML file instead. New writes always use JSON.
+Workflow, prompt and connector files, `.readonly-components.json` and `.connections-cache.json` are
+written to a temporary `*.tmp` file that then replaces the target; every other file, including
+the cloud cache and component files, is overwritten in place. Knowledge downloads stage through
+`<file>.<random hex>.download.tmp` beside the file. None of the temporary files is meant to
+persist.
 
 ---
 
@@ -135,24 +288,118 @@ These components remain in the cloud cache and in the `DefinitionBase` for ID tr
 
 ## Change detection
 
-Local change detection (`GetLocalChanges`) compares workspace files to the cloud cache:
+Local change detection (`GetLocalChanges`) compares the workspace with the cloud cache.
 
-- **Structural comparison**: `RootElement.Equals(other, NodeComparison.Structural)` after stripping `mcs.metadata`. This ignores formatting differences and YAML comment changes.
-- **Metadata comparison**: `DisplayName` and `Description` are compared separately (normalized: trimmed, quotes stripped, line endings unified).
-- **Insert**: component exists locally but not in cloud cache.
-- **Update**: component exists in both but differs structurally or in metadata.
-- **Delete**: component exists in cloud cache but not locally (file was deleted).
+- **Components.** Each component the cache projects is read from its path and compared
+  structurally (`NodeComparison.Structural`, after stripping `mcs.metadata`), so formatting and
+  comments don't count. Display name and description are compared separately, trimmed, unquoted and
+  with line endings unified.
+- **Inserts.** A classic agent reads every `.mcs.yml` file in the workspace that no cached component
+  claims. A CLI agent reads only new files in its CLI folders, plus skill folders and knowledge
+  files (see the [CLI reference](./SYNC-SEMANTICS-CLI.md#authoring-locally-what-a-cli-agent-picks-up)).
+  Two files with the same schema name are reported instead of inserted twice.
+- **Deletes.** A cached component whose file is missing is deleted, unless the read-only record
+  protects it, the workspace still has an older CLI layout, or it belongs to a component
+  collection the agent references. A component collection workspace never deletes an uploaded
+  knowledge file this way.
+- **Environment variables** are compared by schema name and content. A missing file deletes an
+  owned variable only when `.mcs/.environmentvariables-sync.json` shows sync wrote it and the
+  variable has a current value; otherwise the next pull writes the file again.
+- **Connection references** are diffed only for CLI agents (see the CLI reference).
+- **Flows, prompts and connectors** are compared with their cloud copies: flows against the cloud
+  cache, prompts and connectors by content hash against their `.mcs/` baselines.
+- **Settings and icon.** The entity is pushed when the authored settings or the icon differ.
 
-File attachment components are excluded from delete detection — deleting a `.mcs.yml` metadata file does not trigger a server-side delete of the knowledge file.
+Remote change detection (`GetRemoteChangesAsync`) asks the Island control plane for the changes
+since the change token and compares the flows, prompts and connectors in Dataverse with their
+baselines, without writing the workspace.
 
 ---
 
-## Pac parity gaps
+## Merge and conflicts
 
-Two confirmed divergences where the shared library (ported from the extension) provides capabilities that pac does not:
+Pull merges a component edited on both sides three ways, with the cloud cache as the base:
 
-1. **Component collections**: The library clones collection contents into sibling workspaces with cross-references. Pac records only the collection schema name.
+- **Content.** The YAML text is merged line by line (`MergeFinder`/`MergeOutput`). Lines changed on
+  only one side merge cleanly; lines changed differently on both sides are written with git-style
+  markers (`<<<<<<<`, `=======`, `>>>>>>>`) and the file is kept as edited.
+- **Display name and description.** A value changed on one side takes that side's value; changed
+  differently on both sides, the `mcs.metadata` block holds both values between markers.
+- **Deleted in the cloud, edited locally.** The file is kept, wrapped in markers with an empty cloud
+  side.
+- **Settings.** `settings.mcs.yml` is merged the same way, and everything outside the authored
+  settings, including the icon, comes from the cloud entity.
+- **Environment variables** are merged the same way into their files.
+- **Skills.** A CLI skill's text (`SKILL.md`) is merged separately from its anchor.
+- **Uploaded knowledge files** aren't merged; their descriptions are.
 
-2. **Environment variable definitions**: The library projects agent-scoped env vars as `environmentvariables/*.mcs.yml`. Pac does not project them.
+A file with unresolved markers can't be read: sync reports "Unresolved merge conflict. Choose one
+side, remove the conflict markers, then sync again." and push is blocked until the markers are
+gone.
 
-These are not defects — they are feature gaps in pac that the shared library already handles correctly.
+---
+
+## Standalone workflow projects
+
+A cloud flow that belongs to no agent can be cloned into a project of its own:
+
+```
+<project>/
+├── workflow.sync.yaml                   standalone workflow marker
+├── agent.sync.yaml                      layout marker (layoutVersion: 1)
+├── workflows/<name>-<workflow id>/
+│   ├── workflow.json                    flow definition
+│   └── metadata.yml                     Dataverse workflow record
+├── infrastructure/
+│   └── connections/<logical name>.sync.yaml   connection references the flow uses
+└── .mcs/
+    ├── conn.json                        environment binding, without an agent ID
+    └── botdefinition.json               the flow as the cloud last returned it
+```
+
+- `workflow.sync.yaml` is generic YAML holding `workflowProjectVersion: 1`. It marks the folder as
+  a standalone workflow project; adding agent project files supersedes it.
+- A project holds exactly one flow. The project folder is named after the flow, with the flow ID
+  added when that folder is already taken.
+- The connection reference files are derived from `workflow.json`. Push creates any reference the
+  environment doesn't have yet, and a flow whose references aren't bound can be saved as a draft.
+- The cache shares `.mcs/botdefinition.json` with agent sync, so a project that later gains an agent
+  keeps its flow copies. Unlike agent sync, `workflow.json` and `metadata.yml` are written without a
+  byte order mark.
+- New flows can be scaffolded from the template in `Templates/mcs-workflow/` (`WorkflowScaffolder`).
+
+---
+
+## Pac parity notes
+
+The original QA pass recorded two capabilities the library (ported from the extension) had that
+the pac CLI of the time didn't. Both describe pac before it consumed this library and haven't been
+re-checked; for how pac, msagent and the extension share the layout today, see
+[Tools that share this layout](#tools-that-share-this-layout):
+
+1. **Component collections.** The library clones collection contents into sibling workspaces with
+   cross-references; pac recorded only the collection's schema name.
+2. **Environment variable definitions.** The library projects agent-scoped variables to
+   `environmentvariables/*.mcs.yml`; pac didn't project them.
+
+---
+
+## Keeping these documents current
+
+These three documents describe behavior that lives in code, so they drift unless they change with
+it. Update them in the same change whenever you:
+
+- add or change a projection rule, folder or schema name infix (`LspProjection.Rules`,
+  `LspProjection.CliRules`, ObjectModel projector updates) → the shape documents;
+- add, rename or remove a workspace file, a `.mcs/` file, or a sync overlay (`*.sync.yaml`) → this
+  file and the shape documents;
+- change how clone, pull, push, merge, change detection, or read-only components behave → this
+  file;
+- change CLI detection, the layout marker, skill folders, connection references or the CLI new-file
+  scan → [SYNC-SEMANTICS-CLI.md](./SYNC-SEMANTICS-CLI.md);
+- change the pac or msagent commands or scenarios of the interop suite (`lib/external.ts`,
+  `scenarios/groupC.test.ts`) → the [Tools that share this layout](#tools-that-share-this-layout)
+  section.
+
+Describe what the code does today, name the type or method that does it, and mark observations
+that weren't re-verified as such.
