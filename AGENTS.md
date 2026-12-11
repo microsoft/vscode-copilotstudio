@@ -344,35 +344,36 @@ Self-validating journal-based testing tool:
 
 ### Agent Workspace File Structure
 
+The complete, code-verified inventory of every workspace file lives in `src/CopilotStudio.Sync/`:
+
+- [`SYNC-SEMANTICS.md`](src/CopilotStudio.Sync/SYNC-SEMANTICS.md) - workspace kinds, file types, naming, clone/pull/push, `.mcs/` hidden state, read-only components, change detection, merge and conflicts, standalone workflow projects.
+- [`SYNC-SEMANTICS-CLI.md`](src/CopilotStudio.Sync/SYNC-SEMANTICS-CLI.md) - CLI agents (`AuthoringShape.CliCopilot`).
+- [`SYNC-SEMANTICS-CLASSIC.md`](src/CopilotStudio.Sync/SYNC-SEMANTICS-CLASSIC.md) - classic agents and component collections.
+
+Summary (folders appear only when the agent has content for them):
+
 ```
 agent-name/
-  agent.mcs.yml         # Agent instructions
-  settings.mcs.yml      # Agent entity properties
-  connectionreferences.mcs.yml  # Connection references (when present)
-  references.mcs.yml    # Cross-workspace/sub-agent references (when present)
-  collection.mcs.yml    # Component collection metadata (when present)
-  icon.png              # Agent icon (optional)
-  actions/              # Task dialog components
-  agents/               # Sub-agent folders and connected-agent actions/topics
-  connectors/           # Custom connector definitions
-  entities/             # Entity components
-  environmentvariables/ # Environment variable definitions
-  knowledge/            # One file per knowledge source
-  knowledge/files/      # File-based knowledge sources
-  prompts/              # AI Builder prompt definitions
-  settings/             # Additional settings projections
-  skills/               # Skill components
-  topics/               # Topic components
-  translations/         # Localized topic/component files
-  trigger/              # Trigger components
-  variables/            # Variable components
-  workflows/            # Cloud flow workflow definitions
-  .mcs/
-    conn.json           # Connection metadata (dataverse endpoint, agent ID, account info)
-    botdefinition.json  # Cached remote bot definition for diff/sync
-    changetoken.txt     # Remote change token
-    .knowledge-track.json  # Knowledge file change tracking
+  settings.mcs.yml        # Agent identity and settings (BotEntity), both shapes
+  agent.mcs.yml           # Classic: instructions and orchestration (GptComponent)
+  agent.sync.yaml         # CLI: layout marker (layoutVersion: 1)
+  icon.png                # Agent icon
+  references.mcs.yml      # Component collection references
+  connectionreferences.mcs.yml             # Classic: all connection references
+  infrastructure/connections/*.sync.yaml   # CLI: one connection reference per file
+  topics/ actions/ agents/ hooks/ variables/ settings/ entities/ trigger/
+  translations/ custommetrics/ testcases/ skills/  # Components, both shapes (skills/ = Bot Framework skills)
+  tools/ knowledge/[files/]                # Classic: tools, knowledge sources and files; agent skills go in skills/
+  behaviors/ capabilities/tools/ capabilities/knowledge/[files/]   # CLI: agent skills, tools, knowledge
+  environmentvariables/   # Environment variable definitions
+  workflows/<name>-<id>/  # Cloud flows (workflow.json, metadata.yml)
+  prompts/<name>-<id>/    # AI Builder prompts (prompt.json, metadata.yml)
+  connectors/<name>-<id>/ # Custom connectors
+  .mcs/                   # Hidden sync state: conn.json, botdefinition.json (cloud cache),
+                          # changetoken.txt, and per-asset baselines such as .knowledge-sync.json
 ```
+
+Component collections are separate workspaces rooted at `collection.mcs.yml`, and standalone workflow projects are marked by `workflow.sync.yaml`. The VS Code extension, pac and msagent all read and write this layout; see "Tools that share this layout" in `SYNC-SEMANTICS.md`.
 
 ## Configuration
 
@@ -469,3 +470,4 @@ The scenario catalogue is `client/src/tests/ui/lib/groups.ts` and the shapes are
 - `McsYamlReader` / `McsYamlWriter` (`src/CopilotStudio.McsCore/Yaml/`) parse and emit the YAML dialect these workspaces use, verified by differential tests against YamlDotNet. Anchors, aliases, tags, flow collections, block scalars and explicit keys are supported; multi-document streams, merge keys and non-text keys are rejected, and scalars are never type-coerced during parsing. Alias expansion is capped so a billion-laughs document fails fast.
 - `YamlDotNet` is a **test-only** dependency. `src/CopilotStudio.Sync.UnitTests/Yaml/` uses it as the reference implementation for differential tests; no shipping project may reference it.
 - Set `MCS_YAML_CORPUS_ROOT` to a folder of real agent workspaces to run the YAML corpus and byte-identity tests against real data.
+- Keep `src/CopilotStudio.Sync/SYNC-SEMANTICS*.md` evergreen. A change that adds, moves, renames or removes a workspace file or folder, a `.mcs/` file or a `*.sync.yaml` overlay, or that changes a projection rule (`LspProjection.Rules`, `LspProjection.CliRules`), CLI detection, skill folders, connection references, or clone/pull/push/merge/change-detection behavior must update the matching document in the same PR (the "Keeping these documents current" section of `SYNC-SEMANTICS.md` maps changes to documents). Verify paths against the code rather than from memory; for example, project a test fixture with `CliAgentRoundTripReadTests.PushFixtureAsClone` and list the in-memory workspace.
