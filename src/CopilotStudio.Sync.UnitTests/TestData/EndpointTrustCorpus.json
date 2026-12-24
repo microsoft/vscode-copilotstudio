@@ -1,0 +1,61 @@
+{
+  "dataverse": {
+    "trusted": [
+      "https://orgdd8356c3.crm.dynamics.com",
+      "https://contoso.crm4.dynamics.com/",
+      "https://contoso-1.crm11.dynamics.com/api/data/v9.2/",
+      "https://testtestpvabugbashdefault.crmtest.dynamics.com/",
+      "https://contoso.crm.microsoftdynamics.us/",
+      "https://contoso.crm.appsplatform.us/",
+      "https://contoso.crm.dynamics.cn/",
+      "https://contoso.crm.dynamics.microsoft.us/",
+      "https://contoso.crm.dynamics.eaglex.ic.gov/",
+      "https://contoso.crm.dynamics.microsoft.scloud/",
+      "https://CONTOSO.CRM.DYNAMICS.COM:443/",
+      "HTTPS://contoso.crm.dynamics.com/",
+      "https://contoso.crm.dynamics.com./"
+    ],
+    "untrusted": [
+      "https://attacker.example/",
+      "http://contoso.crm.dynamics.com/",
+      "ftp://contoso.crm.dynamics.com/",
+      "https://contoso.crm.dynamics.com:8443/",
+      "https://user@contoso.crm.dynamics.com/",
+      "https://user:secret@contoso.crm.dynamics.com/",
+      "https://contoso.crm.dynamics.com.attacker.example/",
+      "https://crm.dynamics.com/",
+      "https://contoso.notcrm.dynamics.com/",
+      "https://contoso.crmx.dynamics.com/",
+      "https://powervamg.us-il106.gateway.prod.island.powerapps.com/",
+      "https://localhost/",
+      "https://127.0.0.1/",
+      "https://[::1]/",
+      "not a url",
+      ""
+    ]
+  },
+  "agentManagement": {
+    "trusted": [
+      "https://powervamg.us-il106.gateway.prod.island.powerapps.com/",
+      "https://powervamg.us-il002.gateway.test.island.powerapps.com",
+      "https://gateway.island.powerapps.us/",
+      "https://gateway.island.appsplatform.us/",
+      "https://gateway.island.powerapps.cn/",
+      "https://POWERVAMG.US-IL106.GATEWAY.PROD.ISLAND.POWERAPPS.COM:443/",
+      "https://powervamg.us-il106.gateway.prod.island.powerapps.com./"
+    ],
+    "untrusted": [
+      "https://attacker.example/",
+      "https://test.agentmanagement.com/",
+      "https://notisland.powerapps.com/",
+      "https://island.powerapps.com.attacker.example/",
+      "http://powervamg.us-il106.gateway.prod.island.powerapps.com/",
+      "https://powervamg.us-il106.gateway.prod.island.powerapps.com:8443/",
+      "https://user@powervamg.us-il106.gateway.prod.island.powerapps.com/",
+      "https://contoso.crm.dynamics.com/",
+      "https://127.0.0.1/",
+      "not a url",
+      ""
+    ]
+  }
+}

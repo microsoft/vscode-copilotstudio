@@ -55,7 +55,7 @@ public class IslandLicenseCheckSignInTests
         var httpClientFactory = new Mock<IHttpClientFactory>();
         httpClientFactory.Setup(factory => factory.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(new IslandStub(islandResponse), disposeHandler: false));
         var service = new IslandControlPlaneService(Mock.Of<ISyncAuthProvider>(), Mock.Of<IContentAuthoringService>(), isIslandPreauthorized: true, httpClientFactory.Object);
-        service.SetConnectionContext("https://island.example.test/", CoreServicesClusterCategory.Prod);
+        service.SetConnectionContext("https://powervamg.us-il106.gateway.prod.island.powerapps.com/", CoreServicesClusterCategory.Prod);
         return service.GetComponentsAsync(new AuthoringOperationContext(null, new CdsOrganizationInfo(), new BotReference("environment-id", Guid.NewGuid()), null, false), null, CancellationToken.None);
     }
 

@@ -77,10 +77,8 @@
             services.AddSingleton<IAIModelEnrichmentService, MockAIModelEnrichmentService>();
             services.AddSingleton<ICloudFlowDefinitionEnrichementService, MockCloudFlowDefinitionEnrichementService>();
             services.AddSingleton<ISkillResourceContentLoader, MockSkillResourceContentLoader>();
-            services.AddTransient<AuthorizeDataverseRequestHandler>();
             services.AddTransient<AuthorizeCopilotStudioRequestHandler>();
-            AddHttpClient<AuthorizeDataverseRequestHandler>(HttpClientNames.Dataverse);
-            AddHttpClient<AuthorizeCopilotStudioRequestHandler>(HttpClientNames.BotManagement);
+            services.AddHttpClient(HttpClientNames.BotManagement).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false }).ConfigureAdditionalHttpMessageHandlers((handlers, serviceProvider) => { handlers.Add(serviceProvider.GetRequiredService<AuthorizeCopilotStudioRequestHandler>()); handlers.Add(new LoggingHttpHandler(serviceProvider.GetRequiredService<ILogger<LoggingHttpHandler>>())); });
             services.AddHttpClient(HttpClientNames.ConnectionCatalog);
             services.AddSingleton<IConnectionCatalogClient>(sp => new PowerAppsClient(sp.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient(HttpClientNames.ConnectionCatalog), userAgent));
             services.AddSingleton<IMethodHandler, CloneAgentHandler>();
@@ -111,24 +109,6 @@
             services.AddSingleton<IMethodHandler, RemoveConnectionReferenceHandler>();
             services.AddSingleton<IMethodHandler, ListConnectorsHandler>();
             services.AddSingleton<IMethodHandler, CreateConnectionReferenceHandler>();
-            void AddHttpClient<THandler>(string name) where THandler : DelegatingHandler
-            {
-                services.AddHttpClient(name)
-                    .ConfigurePrimaryHttpMessageHandler(() =>
-                    {
-                        return new HttpClientHandler()
-                        {
-                            AllowAutoRedirect = false
-                        };
-                    })
-                    .ConfigureAdditionalHttpMessageHandlers((handlers, sp) =>
-                    {
-                        handlers.Add(sp.GetRequiredService<THandler>());
-                        
-                        var logger = sp.GetRequiredService<ILogger<LoggingHttpHandler>>();
-                        handlers.Add(new LoggingHttpHandler(logger));
-                    });
-            }
         }
 
         #region Mocks

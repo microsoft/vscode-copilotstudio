@@ -45,6 +45,11 @@ internal class IslandControlPlaneService : IIslandControlPlaneService
 
     public async Task<PvaComponentChangeSet> SaveChangesAsync(AuthoringOperationContextBase operationContext, PvaComponentChangeSet pushChangeset, CancellationToken cancellationToken)
     {
+        if (_isIslandPreauthorized)
+        {
+            GetBaseEndpoint();
+        }
+
         using var yamlContext = YamlSerializationContext.UseYamlPassThroughSerializationContext();
         var tag = new BotEntityTag { BypassSynchronization = false, Source = "api" };
         await _contentAuthoringService.SaveChangesAsync(operationContext, pushChangeset, tag, false, false, true, cancellationToken).ConfigureAwait(false);
@@ -145,7 +150,9 @@ internal class IslandControlPlaneService : IIslandControlPlaneService
 
     public string GetBaseEndpoint()
     {
-        return _baseEndpoint.Value ?? throw new InvalidOperationException("Base endpoint is not set.");
+        var baseEndpoint = _baseEndpoint.Value ?? throw new InvalidOperationException("Base endpoint is not set.");
+        SyncEndpointTrust.RequireTrustedAgentManagementEndpoint(SyncEndpointTrust.AbsoluteUriOf(baseEndpoint));
+        return baseEndpoint;
     }
 
     private HttpClient CreateAuthenticatedClient()

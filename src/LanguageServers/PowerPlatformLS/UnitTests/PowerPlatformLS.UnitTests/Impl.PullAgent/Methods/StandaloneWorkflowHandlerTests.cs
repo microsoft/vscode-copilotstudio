@@ -20,14 +20,18 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
     {
         private const string EnvironmentId = "TestEnvironment";
 
+        private const string DataverseUrl = "https://test.crm.dynamics.com";
+
+        private const string AgentManagementUrl = "https://test.gateway.prod.island.powerapps.com";
+
         private static readonly Guid WorkflowId = Guid.Parse("11111111-2222-3333-4444-555555555555");
 
         private static readonly AccountInfo Account = new AccountInfo { AccountId = "account", TenantId = Guid.NewGuid(), AccountEmail = "email" };
 
         private static readonly EnvironmentInfo Environment = new EnvironmentInfo
         {
-            DataverseUrl = "https://test.crm.dynamics.com",
-            AgentManagementUrl = "https://test.agentmanagement.com",
+            DataverseUrl = DataverseUrl,
+            AgentManagementUrl = AgentManagementUrl,
             EnvironmentId = EnvironmentId,
             DisplayName = "Test Environment",
         };
@@ -45,10 +49,10 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
             MaximumCount = maximumCount,
         };
 
-        private static CloneStandaloneWorkflowRequest CloneRequest() => new CloneStandaloneWorkflowRequest
+        private static CloneStandaloneWorkflowRequest CloneRequest(string dataverseUrl = DataverseUrl, string agentManagementUrl = AgentManagementUrl) => new CloneStandaloneWorkflowRequest
         {
             AccountInfo = Account,
-            EnvironmentInfo = Environment,
+            EnvironmentInfo = new EnvironmentInfo { DataverseUrl = dataverseUrl, AgentManagementUrl = agentManagementUrl, EnvironmentId = EnvironmentId, DisplayName = Environment.DisplayName },
             SolutionVersions = Solutions,
             DataverseAccessToken = "dv-token",
             CopilotStudioAccessToken = "cs-token",
@@ -188,14 +192,14 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
             Assert.True(handler.MutatesSolutionState);
         }
 
-        private static async Task<AgentSyncInfo> CloneAndCaptureSyncInfoAsync()
+        private static async Task<AgentSyncInfo> CloneAndCaptureSyncInfoAsync(string agentManagementUrl = AgentManagementUrl)
         {
-            var syncInfo = await CloneAndCaptureSaveAsync();
+            var syncInfo = await CloneAndCaptureSaveAsync(agentManagementUrl);
 
             return syncInfo.SyncInfo;
         }
 
-        private static async Task<(DirectoryPath Folder, AgentSyncInfo SyncInfo)> CloneAndCaptureSaveAsync()
+        private static async Task<(DirectoryPath Folder, AgentSyncInfo SyncInfo)> CloneAndCaptureSaveAsync(string agentManagementUrl = AgentManagementUrl)
         {
             var synchronizer = new Mock<IStandaloneWorkflowSynchronizer>();
             synchronizer
@@ -214,7 +218,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
                 })
                 .Returns(Task.CompletedTask);
 
-            var response = await CloneHandler(synchronizer, workspaceSynchronizer).HandleRequestAsync(CloneRequest(), default, CancellationToken.None);
+            var response = await CloneHandler(synchronizer, workspaceSynchronizer).HandleRequestAsync(CloneRequest(agentManagementUrl: agentManagementUrl), default, CancellationToken.None);
 
             Assert.Equal(200, response.Code);
 
@@ -257,6 +261,32 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
             var syncInfo = await CloneAndCaptureSyncInfoAsync();
 
             Assert.Equal(new Uri(Environment.AgentManagementUrl), syncInfo.AgentManagementEndpoint);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData(" ")]
+        public async Task Clone_WithoutAnAgentManagementEndpoint_BindsTheProjectWithoutOne(string agentManagementUrl)
+        {
+            var syncInfo = await CloneAndCaptureSyncInfoAsync(agentManagementUrl);
+
+            Assert.Null(syncInfo.AgentManagementEndpoint);
+        }
+
+        [Theory]
+        [InlineData("https://attacker.example", AgentManagementUrl)]
+        [InlineData("not a url", AgentManagementUrl)]
+        [InlineData(DataverseUrl, "not a url")]
+        public async Task Clone_WithAnUntrustedEndpoint_DownloadsAndBindsNothing(string dataverseUrl, string agentManagementUrl)
+        {
+            var synchronizer = new Mock<IStandaloneWorkflowSynchronizer>();
+            var workspaceSynchronizer = new Mock<IWorkspaceSynchronizer>();
+
+            var response = await CloneHandler(synchronizer, workspaceSynchronizer).HandleRequestAsync(CloneRequest(dataverseUrl, agentManagementUrl), default, CancellationToken.None);
+
+            Assert.Equal(400, response.Code);
+            synchronizer.VerifyNoOtherCalls();
+            workspaceSynchronizer.VerifyNoOtherCalls();
         }
 
         private static DeleteStandaloneWorkflowRequest DeleteRequest() => new DeleteStandaloneWorkflowRequest

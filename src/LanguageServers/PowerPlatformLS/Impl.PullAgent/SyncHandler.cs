@@ -110,7 +110,7 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent
             AccountInfo = request.AccountInfo,
             DataverseEndpoint = new Uri(request.EnvironmentInfo.DataverseUrl),
             EnvironmentId = request.EnvironmentInfo.EnvironmentId,
-            AgentManagementEndpoint = new Uri(request.EnvironmentInfo.AgentManagementUrl),
+            AgentManagementEndpoint = SyncEndpointTrust.AbsoluteUriOf(request.EnvironmentInfo.AgentManagementUrl),
             SolutionVersions = request.SolutionVersions,
         };
 

@@ -40,8 +40,8 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
                 {
                     EnvironmentId = "workspace-environment",
                     DisplayName = "Workspace environment",
-                    DataverseUrl = "https://workspace.example.com",
-                    AgentManagementUrl = "https://workspace-management.example.com",
+                    DataverseUrl = "https://workspace.crm.dynamics.com",
+                    AgentManagementUrl = "https://workspace.gateway.prod.island.powerapps.com",
                 },
                 SolutionVersions = new SolutionInfo(),
                 CopilotStudioAccessToken = string.Empty,

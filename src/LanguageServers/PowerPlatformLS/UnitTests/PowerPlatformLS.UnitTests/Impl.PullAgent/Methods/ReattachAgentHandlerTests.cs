@@ -32,7 +32,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
         private const string AccountId = "testAccount";
         private const string AccountEmail = "testEmail";
         private const string DataverseUrl = "https://test.crm.dynamics.com";
-        private const string AgentManagementUrl = "https://test.agentmanagement.com";
+        private const string AgentManagementUrl = "https://test.gateway.prod.island.powerapps.com";
         private const string SolutionName = "TestSolution";
         private const string CopilotStudioToken = "CopilotStudioToken";
         private const string DataverseToken = "DataverseToken";
@@ -430,6 +430,53 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
             Assert.Equal(200, response.Code);
             Assert.True(synchronizer.ConnectorPushOverwroteRemoteChanges);
             Assert.True(synchronizer.ProvisionConnectionReferencesCalled);
+        }
+
+        [Theory]
+        [InlineData("https://attacker.example", AgentManagementUrl)]
+        [InlineData("not a url", AgentManagementUrl)]
+        [InlineData(DataverseUrl, "https://attacker.example")]
+        [InlineData(DataverseUrl, "not a url")]
+        public async Task ReattachAgentUntrustedEndpointChangesNothingTest(string dataverseUrl, string agentManagementUrl)
+        {
+            var context = CreateTestSetup();
+            context.Request.EnvironmentInfo.DataverseUrl = dataverseUrl;
+            context.Request.EnvironmentInfo.AgentManagementUrl = agentManagementUrl;
+            var dataverseClient = new MockDataverseClient();
+            var synchronizer = new TestWorkspaceSynchronizerProvisionTracking();
+            var handler = TestHandlerFactory.CreateHandler(dataverseClient, synchronizer, CreateOperationProvider());
+
+            var response = await handler.HandleRequestAsync(context.Request, context.RequestContext, CancellationToken.None);
+
+            Assert.Equal(400, response.Code);
+            Assert.False(dataverseClient.CreateNewAgentCalled);
+            Assert.False(dataverseClient.CreateComponentCollectionCalled);
+            Assert.False(dataverseClient.GetAgentInfoCalled);
+            Assert.Empty(dataverseClient.WorkflowCalls);
+            Assert.Null(synchronizer.ConnectorPushOverwroteRemoteChanges);
+            Assert.False(synchronizer.ProvisionConnectionReferencesCalled);
+            Assert.Equal(0, synchronizer.UpsertWorkflowCallCount);
+            Assert.Equal(0, synchronizer.UpsertAIPromptCallCount);
+            Assert.Equal(0, synchronizer.ClearComponentSyncBaselinesCount);
+            Assert.False(synchronizer.ReattachCalled);
+            Assert.Equal(0, synchronizer.SavedSyncInfoCount);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData(" ")]
+        public async Task ReattachAgentWithoutAnAgentManagementEndpointBindsTheWorkspaceWithoutOneTest(string agentManagementUrl)
+        {
+            var context = CreateTestSetup();
+            context.Request.EnvironmentInfo.AgentManagementUrl = agentManagementUrl;
+            var synchronizer = new TestWorkspaceSynchronizer();
+            var handler = TestHandlerFactory.CreateHandler(new MockDataverseClient(), synchronizer, CreateOperationProvider());
+
+            var response = await handler.HandleRequestAsync(context.Request, context.RequestContext, CancellationToken.None);
+
+            Assert.Equal(200, response.Code);
+            Assert.Null(response.AgentSyncInfo!.AgentManagementEndpoint);
+            Assert.Equal(1, synchronizer.SavedSyncInfoCount);
         }
 
         [Fact]
@@ -1175,7 +1222,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
                 AgentId = Guid.NewGuid(),
                 EnvironmentId = "TestEnv",
                 DataverseEndpoint = new Uri("https://test.crm.dynamics.com"),
-                AgentManagementEndpoint = new Uri("https://test.agentmanagement.com"),
+                AgentManagementEndpoint = new Uri("https://test.gateway.prod.island.powerapps.com"),
                 AccountInfo = new AccountInfo
                 {
                     AccountId = "testAccount",

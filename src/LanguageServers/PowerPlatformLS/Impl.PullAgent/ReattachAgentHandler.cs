@@ -61,12 +61,13 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent
         public async Task<ReattachAgentResponse> HandleRequestAsync(ReattachAgentRequest request, RequestContext context, CancellationToken cancellationToken)
         {
             var workspaceFolder = request.WorkspaceUri.ToDirectoryPath();
-            var defaultSyncInfo = ConnectionHelper.BuildDefaultSyncInfo(request);
+            AgentSyncInfo? defaultSyncInfo = null;
 
             try
             {
                 var workspace = (IMcsWorkspace)context.Workspace;
                 await ConnectionHelper.ApplyConnectionContext(_islandControlPlaneService, _dataverseTokenManager, _dataverseHttpClientAccessor, _dataverseClient, request, _workspaceSynchronizer, workspace);
+                defaultSyncInfo = request.BuildSyncInfo(Guid.Empty);
 
                 var language = context.Language;
 
@@ -196,17 +197,7 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent
                     }
                 }
 
-                var syncInfo = new AgentSyncInfo()
-                {
-                    AgentId = isComponentCollectionWorkspace ? null : cloudId,
-                    ComponentCollectionId = isComponentCollectionWorkspace ? cloudId : null,
-                    DataverseEndpoint = new Uri(request.EnvironmentInfo.DataverseUrl),
-                    EnvironmentId = request.EnvironmentInfo.EnvironmentId,
-                    EnvironmentDisplayName = request.EnvironmentInfo.DisplayName,
-                    AccountInfo = request.AccountInfo,
-                    SolutionVersions = request.SolutionVersions,
-                    AgentManagementEndpoint = new Uri(request.EnvironmentInfo.AgentManagementUrl)
-                };
+                var syncInfo = request.BuildSyncInfo(isComponentCollectionWorkspace ? null : cloudId, isComponentCollectionWorkspace ? cloudId : null);
 
                 var operationContext = await _operationContextProvider.GetAsync(syncInfo);
 
@@ -334,7 +325,7 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent
             }
         }
 
-        private static ReattachAgentResponse CreateErrorResponse(int code, string message, AgentSyncInfo defaultSyncInfo) => new()
+        private static ReattachAgentResponse CreateErrorResponse(int code, string message, AgentSyncInfo? defaultSyncInfo) => new()
         {
             Code = code,
             Message = message,

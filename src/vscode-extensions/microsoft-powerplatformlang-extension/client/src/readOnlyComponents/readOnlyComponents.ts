@@ -8,6 +8,7 @@ import { GetFileResponse, ListReadOnlyComponentsRequest, ListReadOnlyComponentsR
 import { buildAgentPortalUrl } from '../clone/agentIdentifier';
 import { AuthError, isIdentityUnbound } from '../clients/account';
 import { toFolderUri } from '../utils/genericUtils';
+import { UntrustedEndpointError } from '../utils/endpointTrust';
 
 export const READ_ONLY_COMPONENT_SCHEME = 'mcs-readonly';
 export const OPEN_IN_COPILOT_STUDIO_ACTION = 'Open in Copilot Studio';
@@ -357,7 +358,7 @@ const tryConnect = async ({ syncInfo, workspaceUri }: CopilotStudioWorkspace): P
   try {
     return syncInfo.agentManagementEndpoint || await tryRepairAgentManagementEndpoint(syncInfo, workspaceUri) ? await buildLspRequestPayload(syncInfo) : undefined;
   } catch (error) {
-    if (error instanceof AuthError) {
+    if (error instanceof AuthError || error instanceof UntrustedEndpointError) {
       return undefined;
     }
 

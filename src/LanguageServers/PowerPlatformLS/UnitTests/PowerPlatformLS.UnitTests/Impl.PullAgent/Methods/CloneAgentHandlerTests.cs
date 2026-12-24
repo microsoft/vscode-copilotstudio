@@ -117,7 +117,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
             Assets = new AssetsToClone { CloneAgent = true },
             RootFolder = new Uri(_rootFolder),
             AccountInfo = new AccountInfo { AccountId = "account-id", TenantId = Guid.NewGuid(), AccountEmail = "user@contoso.com" },
-            EnvironmentInfo = new EnvironmentInfo { DataverseUrl = "https://test.crm.dynamics.com", AgentManagementUrl = "https://test.agentmanagement.com", EnvironmentId = "environment-id", DisplayName = "Test Environment" },
+            EnvironmentInfo = new EnvironmentInfo { DataverseUrl = "https://test.crm.dynamics.com", AgentManagementUrl = "https://test.gateway.prod.island.powerapps.com", EnvironmentId = "environment-id", DisplayName = "Test Environment" },
             SolutionVersions = new SolutionInfo { CopilotStudioSolutionVersion = new Version(1, 0, 0, 0) },
             CopilotStudioAccessToken = "copilot-studio-token",
             DataverseAccessToken = "dataverse-token",

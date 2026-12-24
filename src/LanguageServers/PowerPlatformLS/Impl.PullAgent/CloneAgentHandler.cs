@@ -79,7 +79,7 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent
                 var syncInfo = request.GetSyncInfo();
 
                 var rootPath = ValidateRequest(request);
-                var allOperations = await _operationContextProvider.GetAllAsync(request.GetSyncInfo(), request.Assets);
+                var allOperations = await _operationContextProvider.GetAllAsync(syncInfo, request.Assets);
 
                 List<DirectoryPath> touchups = new List<DirectoryPath>();
                 string? agentFolderName = null;

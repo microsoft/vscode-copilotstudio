@@ -1,4 +1,7 @@
 import * as assert from 'node:assert';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { afterEach, describe, test } from 'node:test';
 import * as vscode from 'vscode';
 import {
@@ -22,7 +25,8 @@ import { registerSyncCommands, requestsRemoteOverwrite, resolveWorkspaceArg } fr
 import { AIPromptSchemaNamePrefix, CustomConnectorSchemaNamePrefix, LspMethods } from '../../constants';
 import logger, { formatFileName, formatPii, PiiRedactionType, prepareLogData, sanitizeErrorDetails, stripPiiTags } from '../../services/logger';
 import { LspRequestError, LSP_LOCAL_CHANGES_DELETED_REMOTELY, LSP_UNKEEPABLE_LOCAL_CHANGES_DELETED_REMOTELY, LSP_UNPUSHED_LOCAL_CHANGES } from '../../services/lspClient';
-import type { SyncRequest, SyncResponse, WorkflowResponse } from '../../types';
+import type { AgentSyncInfo, EnvironmentInfo, SyncRequest, SyncResponse, WorkflowResponse } from '../../types';
+import { MISSING_DATAVERSE_ENDPOINT_MESSAGE, UNTRUSTED_ENDPOINT_MESSAGE } from '../../utils/endpointTrust';
 import { replace, restoreReplaced } from './helpers/replace';
 
 import { ThemeIcon } from 'vscode';
@@ -56,7 +60,7 @@ const runProgressInline = () => replace(vscode.window as any, 'withProgress', as
 
 const replaceLanguageServer = (sendRequest: (method: string, request: SyncRequest) => Promise<unknown>) => {
 	replace(require('../../sync/localWorkspaces'), 'repairAccountInfo', async () => 'already-bound');
-	replace(require('../../sync/localWorkspaces'), 'refreshSyncInfoFromConnection', () => workflowSyncInfo);
+	replace(require('../../sync/localWorkspaces'), 'readWorkspaceConnection', () => ({ syncInfo: workflowSyncInfo, contents: 'connection' }));
 	replace(require('../../services/lspClient'), 'buildLspRequestPayload', async () => ({ accountInfo: workflowSyncInfo.accountInfo }));
 	replace(require('../../services/lspClient'), 'lspClient', { sendRequest });
 };
@@ -585,12 +589,6 @@ describe('workspaceSynchronizer: workspace binding', () => {
 	const captureOverrideAccountInfo = async (
 		accountOverride: Parameters<typeof sync>[9]
 	): Promise<Record<string, unknown>> => {
-		const localWorkspaces = require('../../sync/localWorkspaces') as typeof import('../../sync/localWorkspaces');
-		const lspClient = require('../../services/lspClient') as typeof import('../../services/lspClient');
-		const originalRefreshSyncInfo = localWorkspaces.refreshSyncInfoFromConnection;
-		const originalRepairAccountInfo = localWorkspaces.repairAccountInfo;
-		const captureSnapshotDescriptor = Object.getOwnPropertyDescriptor(localWorkspaces, 'captureWorkspaceConnectionSnapshot');
-		const buildPayloadDescriptor = Object.getOwnPropertyDescriptor(lspClient, 'buildLspRequestPayload');
 		const persistedSyncInfo = {
 			accountInfo: {
 				accountId: 'persisted-account-id',
@@ -608,20 +606,11 @@ describe('workspaceSynchronizer: workspace binding', () => {
 		};
 		let capturedAccountInfo: Record<string, unknown> | undefined;
 
-		localWorkspaces.repairAccountInfo = async () => 'already-bound';
-		localWorkspaces.refreshSyncInfoFromConnection = () => persistedSyncInfo;
-		Object.defineProperty(localWorkspaces, 'captureWorkspaceConnectionSnapshot', {
-			value: () => 'connection-snapshot',
-			writable: true,
-			configurable: true,
-		});
-		Object.defineProperty(lspClient, 'buildLspRequestPayload', {
-			value: async (syncInfo: CopilotStudioWorkspace['syncInfo']) => {
-				capturedAccountInfo = syncInfo?.accountInfo as unknown as Record<string, unknown>;
-				throw new Error('captured override identity');
-			},
-			writable: true,
-			configurable: true,
+		replace(require('../../sync/localWorkspaces'), 'repairAccountInfo', async () => 'already-bound');
+		replace(require('../../sync/localWorkspaces'), 'readWorkspaceConnection', () => ({ syncInfo: persistedSyncInfo, contents: 'connection-snapshot' }));
+		replace(require('../../services/lspClient'), 'buildLspRequestPayload', async (syncInfo: CopilotStudioWorkspace['syncInfo']) => {
+			capturedAccountInfo = syncInfo?.accountInfo as unknown as Record<string, unknown>;
+			throw new Error('captured override identity');
 		});
 
 		try {
@@ -632,14 +621,7 @@ describe('workspaceSynchronizer: workspace binding', () => {
 			assert.ok(capturedAccountInfo);
 			return capturedAccountInfo;
 		} finally {
-			localWorkspaces.repairAccountInfo = originalRepairAccountInfo;
-			localWorkspaces.refreshSyncInfoFromConnection = originalRefreshSyncInfo;
-			if (captureSnapshotDescriptor) {
-				Object.defineProperty(localWorkspaces, 'captureWorkspaceConnectionSnapshot', captureSnapshotDescriptor);
-			}
-			if (buildPayloadDescriptor) {
-				Object.defineProperty(lspClient, 'buildLspRequestPayload', buildPayloadDescriptor);
-			}
+			restoreReplaced();
 		}
 	};
 
@@ -716,29 +698,167 @@ describe('workspaceSynchronizer: workspace binding', () => {
 		}
 	});
 
-	test('starts out reporting no failed operation', () => {
-		removeSynchronizer(bindingUri);
-		const synchronizer = getOrAddSynchronizer(workspaceWithAccount('chosen.tenant'));
-
-		assert.strictEqual(synchronizer.lastOperationSucceeded, true);
-		assert.strictEqual(synchronizer.syncState, SyncState.Idle);
-		removeSynchronizer(bindingUri);
-	});
-
-	test('reports a failed operation so callers can skip follow-up refreshes', async () => {
+	test('returns to Idle and tells its listeners when an operation fails', async () => {
 		removeSynchronizer(bindingUri);
 		const synchronizer = getOrAddSynchronizer(workspaceWithAccount(''));
-		const observed: { state: SyncState; succeeded: boolean }[] = [];
-		synchronizer.subscribe(state => { observed.push({ state, succeeded: synchronizer.lastOperationSucceeded }); });
+		const observed: SyncState[] = [];
+		synchronizer.subscribe(state => { observed.push(state); });
 
 		await assert.rejects(() => synchronizer.fetch());
 
-		assert.strictEqual(synchronizer.lastOperationSucceeded, false);
-		const idleTransition = observed.find(entry => entry.state === SyncState.Idle);
-		assert.ok(idleTransition, 'listeners must still see the return to Idle');
-		assert.strictEqual(idleTransition.succeeded, false, 'the Idle listener must be able to see the failure');
+		assert.deepStrictEqual(observed, [SyncState.Fetching, SyncState.Idle]);
+		assert.strictEqual(synchronizer.syncState, SyncState.Idle);
 		removeSynchronizer(bindingUri);
 	});
+});
+
+describe('workspaceSynchronizer: environment chosen by Reattach', () => {
+	const organization = 'https://orgdd8356c3.crm.dynamics.com';
+	const gateway = 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/';
+	const untrusted = 'https://attacker.example/';
+	const account = { accountId: 'oid.a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountEmail: 'dev@contoso.com', tenantId: 'a30263b9-1caf-4db5-ab53-ed3850c0bd1f' };
+	const environment: EnvironmentInfo = { environmentId: 'environment-id', displayName: 'Environment', dataverseUrl: organization, agentManagementUrl: gateway };
+	const connection = {
+		DataverseEndpoint: organization,
+		EnvironmentId: environment.environmentId,
+		AccountInfo: { AccountId: account.accountId, TenantId: account.tenantId, AccountEmail: account.accountEmail, clusterCategory: null },
+		AgentId: '93b2ef34-5d52-4b2e-ad2e-214db365a58f',
+		SolutionVersions: { SolutionVersions: { msdyn_RelevanceSearch: '1.0.3482.1' }, CopilotStudioSolutionVersion: '2026.8.2.21776719' },
+		AgentManagementEndpoint: gateway,
+	};
+	let folders: string[] = [];
+	let payloadSyncInfos: AgentSyncInfo[] = [];
+	let pullCount = 0;
+
+	const connectionPath = (workspace: CopilotStudioWorkspace) => path.join(vscode.Uri.parse(workspace.workspaceUri).fsPath, '.mcs', 'conn.json');
+
+	const readConnection = (workspace: CopilotStudioWorkspace) => JSON.parse(fs.readFileSync(connectionPath(workspace), 'utf-8'));
+
+	const changeConnectionElsewhere = (workspace: CopilotStudioWorkspace) => fs.writeFileSync(connectionPath(workspace), JSON.stringify({ ...readConnection(workspace), EnvironmentDisplayName: 'Changed elsewhere' }), 'utf-8');
+
+	const assertConnectionKeptAsChangedElsewhere = (workspace: CopilotStudioWorkspace) => {
+		const persisted = readConnection(workspace);
+		assert.deepStrictEqual([persisted.DataverseEndpoint, persisted.EnvironmentDisplayName], [untrusted, 'Changed elsewhere']);
+	};
+
+	const createAgent = (connectionOverrides: Record<string, unknown>): CopilotStudioWorkspace => {
+		const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'mcs-reattach-refresh-'));
+		folders.push(folder);
+		fs.mkdirSync(path.join(folder, '.mcs'));
+		fs.writeFileSync(path.join(folder, '.mcs', 'conn.json'), JSON.stringify({ ...connection, ...connectionOverrides }), 'utf-8');
+		return { ...createMockWorkspace('Reattached Agent'), workspaceUri: vscode.Uri.file(folder).toString(), syncInfo: { accountInfo: account } as AgentSyncInfo };
+	};
+
+	const arrange = (pull: () => Promise<unknown> = async () => ({ localChanges: [] })) => {
+		payloadSyncInfos = [];
+		pullCount = 0;
+		replace(require('../../services/lspClient'), 'buildLspRequestPayload', async (syncInfo: AgentSyncInfo) => {
+			payloadSyncInfos.push(syncInfo);
+			return { accountInfo: syncInfo.accountInfo };
+		});
+		replace(require('../../services/lspClient'), 'lspClient', {
+			sendRequest: async () => {
+				pullCount++;
+				return await pull();
+			},
+		});
+		replace(logger as any, 'logInfo', () => undefined);
+		replace(logger as any, 'logError', () => undefined);
+	};
+
+	const refreshFrom = (workspace: CopilotStudioWorkspace, chosenEnvironment: EnvironmentInfo = environment) => sync(workspace, 'Refresh', LspMethods.SYNC_PULL, true, true, true, false, false, true, account, false, { environment: chosenEnvironment });
+
+	afterEach(() => {
+		restoreReplaced();
+		folders.forEach(folder => fs.rmSync(folder, { recursive: true, force: true }));
+		folders = [];
+	});
+
+	for (const [endpointName, untrustedConnection] of [['Dataverse', { DataverseEndpoint: untrusted }], ['agent management', { AgentManagementEndpoint: untrusted }]] as const) {
+		test(`replaces an untrusted ${endpointName} endpoint with the chosen environment's once the pull succeeds`, async () => {
+			arrange();
+			const workspace = createAgent(untrustedConnection);
+
+			await refreshFrom(workspace);
+
+			assert.deepStrictEqual([payloadSyncInfos[0].dataverseEndpoint, payloadSyncInfos[0].agentManagementEndpoint], [organization, gateway]);
+			const persisted = readConnection(workspace);
+			assert.deepStrictEqual([persisted.DataverseEndpoint, persisted.AgentManagementEndpoint], [organization, gateway]);
+			assert.deepStrictEqual([workspace.syncInfo?.dataverseEndpoint, workspace.syncInfo?.agentManagementEndpoint], [organization, gateway]);
+		});
+	}
+
+	test('keeps the connection unchanged when the pull fails', async () => {
+		arrange(async () => { throw new Error('pull failed'); });
+		const workspace = createAgent({ DataverseEndpoint: untrusted });
+
+		await assert.rejects(() => refreshFrom(workspace), /pull failed/);
+
+		assert.strictEqual(readConnection(workspace).DataverseEndpoint, untrusted);
+	});
+
+	test('refuses an environment other than the one the connection names before sending anything', async () => {
+		arrange();
+		const workspace = createAgent({ DataverseEndpoint: untrusted });
+
+		await assert.rejects(() => refreshFrom(workspace, { ...environment, environmentId: 'other-environment' }), /Refresh failed because the connection changed/);
+
+		assert.strictEqual(payloadSyncInfos.length, 0);
+		assert.strictEqual(pullCount, 0);
+		assert.strictEqual(readConnection(workspace).DataverseEndpoint, untrusted);
+	});
+
+	test('does not overwrite a connection changed while the pull was running', async () => {
+		const workspace = createAgent({ DataverseEndpoint: untrusted });
+		arrange(async () => {
+			changeConnectionElsewhere(workspace);
+			return { localChanges: [] };
+		});
+
+		await assert.rejects(() => refreshFrom(workspace), /changed during Refresh/);
+
+		assertConnectionKeptAsChangedElsewhere(workspace);
+	});
+
+	test('does not retry against a connection changed while the user resolved a conflict', async () => {
+		const workspace = createAgent({ DataverseEndpoint: untrusted });
+		arrange(async () => { throw new LspRequestError(LSP_UNPUSHED_LOCAL_CHANGES, 'The workspace holds unpushed local changes.'); });
+		replace(vscode.window as any, 'showWarningMessage', async () => {
+			changeConnectionElsewhere(workspace);
+			return 'Replace local changes';
+		});
+
+		await assert.rejects(() => refreshFrom(workspace), /Refresh failed because the connection changed/);
+
+		assert.strictEqual(pullCount, 1);
+		assertConnectionKeptAsChangedElsewhere(workspace);
+	});
+
+	test('does not retry against a connection changed while the user signed in again', async () => {
+		const workspace = createAgent({ DataverseEndpoint: untrusted });
+		arrange(async () => { throw new Error('UserNotMemberOfOrg'); });
+		replace(require('../../clients/account'), 'resetAccount', () => changeConnectionElsewhere(workspace));
+
+		await assert.rejects(() => refreshFrom(workspace), /Refresh failed because the connection changed/);
+
+		assert.strictEqual(pullCount, 1);
+		assertConnectionKeptAsChangedElsewhere(workspace);
+	});
+
+	for (const [description, connectionOverrides, message] of [
+		['the untrusted endpoint', { DataverseEndpoint: untrusted }, UNTRUSTED_ENDPOINT_MESSAGE],
+		['the missing Dataverse endpoint', { DataverseEndpoint: null }, MISSING_DATAVERSE_ENDPOINT_MESSAGE],
+	] as const) {
+		test(`without a chosen environment, reports ${description} instead of a generic connection error`, async () => {
+			arrange();
+			const workspace = createAgent(connectionOverrides);
+
+			await assert.rejects(() => sync(workspace, 'Refresh', LspMethods.SYNC_PULL, true), { message: `Refresh failed. ${message}` });
+
+			assert.strictEqual(payloadSyncInfos.length, 0);
+			assert.strictEqual(pullCount, 0);
+		});
+	}
 });
 
 describe('workspaceSynchronizer: remote change conflicts', () => {

@@ -18,71 +18,57 @@ public interface IOperationContextProvider
 
 internal class OperationContextProvider : IOperationContextProvider
 {
-    public async Task<ImmutableArray<AuthoringOperationContextBase>> GetAllAsync(AgentSyncInfo agentInfo, AssetsToClone assetsToClone)
+    public Task<ImmutableArray<AuthoringOperationContextBase>> GetAllAsync(AgentSyncInfo agentInfo, AssetsToClone assetsToClone)
     {
-        var accountInfo = agentInfo.AccountInfo ?? throw new InvalidOperationException($"Missing AccountInfo");
-
-        var organizationInfo = GetOrganizationInfo(agentInfo);
+        var (principal, organizationInfo) = GetPrincipalAndOrganization(agentInfo);
         var result = ImmutableArray.CreateBuilder<AuthoringOperationContextBase>();
         if (assetsToClone.CloneAgent)
         {
-            result.Add(await GetAsync(agentInfo).ConfigureAwait(false));
+            result.Add(CreateContext(agentInfo, principal, organizationInfo));
         }
 
         foreach (var item in assetsToClone.ComponentCollectionIds)
         {
             var reference = new BotComponentCollectionReference(agentInfo.EnvironmentId, item);
-            result.Add(new BotComponentCollectionAuthoringOperationContext(new PrincipalObjectReference(accountInfo.TenantId, Guid.Empty), organizationInfo, reference, null));
+            result.Add(new BotComponentCollectionAuthoringOperationContext(principal, organizationInfo, reference, null));
         }
 
-        return result.ToImmutable();
+        return Task.FromResult(result.ToImmutable());
     }
 
     public Task<AuthoringOperationContextBase> GetAsync(AgentSyncInfo agentInfo)
     {
-        var accountInfo = agentInfo.AccountInfo ?? throw new InvalidOperationException($"Missing AccountInfo");
-
-        var principal = new PrincipalObjectReference(accountInfo.TenantId, Guid.Empty);
-        var organizationInfo = GetOrganizationInfo(agentInfo);
-
-        AuthoringOperationContextBase botOperationContext;
-        if (agentInfo.AgentId != null)
-        {
-            botOperationContext = new AuthoringOperationContext(
-                principal,
-                organizationInfo,
-                agentInfo.BotReference,
-                null,
-                false);
-        }
-        else if (agentInfo.ComponentCollectionId != null)
-        {
-            var reference = new BotComponentCollectionReference(agentInfo.EnvironmentId, agentInfo.ComponentCollectionId.Value);
-
-            botOperationContext = new BotComponentCollectionAuthoringOperationContext(
-                principal,
-                organizationInfo,
-                reference,
-                null);
-        }
-        else
-        {
-            throw new InvalidOperationException($"Sync info is missing Id");
-        }
-
-        return Task.FromResult(botOperationContext);
+        var (principal, organizationInfo) = GetPrincipalAndOrganization(agentInfo);
+        return Task.FromResult(CreateContext(agentInfo, principal, organizationInfo));
     }
 
-    private static CdsOrganizationInfo GetOrganizationInfo(AgentSyncInfo agentInfo)
+    private static AuthoringOperationContextBase CreateContext(AgentSyncInfo agentInfo, PrincipalObjectReference principal, CdsOrganizationInfo organizationInfo)
+    {
+        if (agentInfo.AgentId != null)
+        {
+            return new AuthoringOperationContext(principal, organizationInfo, agentInfo.BotReference, null, false);
+        }
+
+        if (agentInfo.ComponentCollectionId != null)
+        {
+            var reference = new BotComponentCollectionReference(agentInfo.EnvironmentId, agentInfo.ComponentCollectionId.Value);
+            return new BotComponentCollectionAuthoringOperationContext(principal, organizationInfo, reference, null);
+        }
+
+        throw new InvalidOperationException($"Sync info is missing Id");
+    }
+
+    private static (PrincipalObjectReference Principal, CdsOrganizationInfo OrganizationInfo) GetPrincipalAndOrganization(AgentSyncInfo agentInfo)
     {
         var accountInfo = agentInfo.AccountInfo ?? throw new InvalidOperationException($"Missing AccountInfo");
         var solutionVersions = agentInfo.SolutionVersions ?? throw new InvalidOperationException($"Missing SolutionVersions");
-
-        return new CdsOrganizationInfo(
+        var organizationInfo = new CdsOrganizationInfo(
             accountInfo.TenantId,
-            agentInfo.DataverseEndpoint,
+            SyncEndpointTrust.RequireTrustedDataverseEndpoint(agentInfo.DataverseEndpoint),
             pvaSolutionVersion: solutionVersions.CopilotStudioSolutionVersion,
             dvTableSearchGlossaryAndSynonymsSolutionVersion: solutionVersions.GetRelevanceSearchSolutionVersion(),
             dvTableSearchSolutionVersion: solutionVersions.GetDataverseTableSearchSolutionUniqueName());
+
+        return (new PrincipalObjectReference(accountInfo.TenantId, Guid.Empty), organizationInfo);
     }
 }

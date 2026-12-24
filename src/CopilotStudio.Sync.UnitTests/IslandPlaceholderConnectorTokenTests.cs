@@ -114,7 +114,7 @@ public class IslandPlaceholderConnectorTokenTests
         var httpClientFactory = new Mock<IHttpClientFactory>();
         httpClientFactory.Setup(factory => factory.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(island, disposeHandler: false));
         var service = new IslandControlPlaneService(new Mock<ISyncAuthProvider>().Object, contentAuthoringService, isIslandPreauthorized: true, httpClientFactory.Object);
-        service.SetConnectionContext("https://island.example.test/", CoreServicesClusterCategory.Prod);
+        service.SetConnectionContext("https://powervamg.us-il106.gateway.prod.island.powerapps.com/", CoreServicesClusterCategory.Prod);
         return service;
     }
 

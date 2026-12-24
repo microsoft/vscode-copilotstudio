@@ -8,6 +8,7 @@ import { virtualKnowledgeFileSystemProvider } from '../../knowledgeFiles/virtual
 import { CopilotStudioWorkspace } from '../../sync/localWorkspaces';
 import { LspMethods } from '../../constants';
 import logger from '../../services/logger';
+import { UntrustedEndpointError } from '../../utils/endpointTrust';
 
 describe('virtualKnowledgeFileSystemProvider', () => {
     let provider: virtualKnowledgeFileSystemProvider;
@@ -154,6 +155,22 @@ describe('virtualKnowledgeFileSystemProvider', () => {
         await provider.refresh();
 
         assert.strictEqual(payloadCalls, 0);
+        assert.strictEqual(errorCalls, 0);
+        assert.strictEqual(provider.getEntries().length, 0);
+    });
+
+    test('refresh silently skips a workspace whose connection names an untrusted endpoint', async () => {
+        const lspMod = require('../../services/lspClient');
+        let errorCalls = 0;
+        lspMod.buildLspRequestPayload = async () => {
+            throw new UntrustedEndpointError('untrusted-endpoint');
+        };
+        (logger.logError as any) = () => {
+            errorCalls++;
+        };
+
+        await provider.refresh();
+
         assert.strictEqual(errorCalls, 0);
         assert.strictEqual(provider.getEntries().length, 0);
     });

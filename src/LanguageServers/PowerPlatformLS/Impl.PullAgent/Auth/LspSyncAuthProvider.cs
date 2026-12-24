@@ -12,7 +12,7 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent.Auth;
 ///
 /// Audience mapping:
 ///   api:// URIs (Island control plane app IDs) → CopilotStudio token
-///   https:// URIs (Dataverse org URLs)          → Dataverse token
+///   https:// URIs (trusted Dataverse org URLs)  → Dataverse token; any other audience is refused
 /// </summary>
 internal sealed class LspSyncAuthProvider : ISyncAuthProvider
 {
@@ -29,8 +29,14 @@ internal sealed class LspSyncAuthProvider : ISyncAuthProvider
         // Dataverse audiences use "https" (e.g., https://org.crm.dynamics.com).
         var token = string.Equals(audience.Scheme, "api", StringComparison.OrdinalIgnoreCase)
             ? _tokenProvider.GetCopilotStudioToken()
-            : _tokenProvider.GetDataverseToken();
+            : GetDataverseToken(audience);
 
         return Task.FromResult(token);
+    }
+
+    private string GetDataverseToken(Uri audience)
+    {
+        SyncEndpointTrust.RequireTrustedDataverseEndpoint(audience);
+        return _tokenProvider.GetDataverseToken();
     }
 }

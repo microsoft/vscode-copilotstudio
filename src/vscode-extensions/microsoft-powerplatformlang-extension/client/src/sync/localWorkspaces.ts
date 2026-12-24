@@ -6,6 +6,7 @@ import { lspClient } from '../services/lspClient';
 import { AccountInfo, AgentSyncInfo } from "../types";
 import { getIcon } from "../icon";
 import { getClusterCategory, isChildUri, blankToUndefined } from '../utils/genericUtils';
+import { describeEndpointRefusal, EndpointRefusal, getEndpointRefusal } from '../utils/endpointTrust';
 import { DEFAULT_ENVIRONMENT_LOOKUPS, EnvironmentLookup } from '../clients/bapClient';
 import { AuthError, extractTenantId, getAuthAccountState, getStoredAccountSummaries, hasUsableTenantId, onAuthStateChanged, resolveAccountIdentity, selectAccountCandidates, StoredAccountSummary } from '../clients/account';
 import { whoAmIAsync } from '../clients/dataverseClient';
@@ -94,7 +95,11 @@ export type AccountRepairOutcome =
   | 'inaccessible'
   | 'transient-failure'
   | 'stale'
+  | EndpointRefusal
   | 'failed';
+
+/** Returns whether the repair left the workspace bound to an account. */
+export const isAccountBound = (outcome: AccountRepairOutcome): boolean => outcome === 'repaired' || outcome === 'already-bound';
 
 export function getAccountRepairFailureMessage(displayText: string, outcome: AccountRepairOutcome): string {
   switch (outcome) {
@@ -106,6 +111,9 @@ export function getAccountRepairFailureMessage(displayText: string, outcome: Acc
       return `${displayText} failed. Could not verify account access. Try again.`;
     case 'stale':
       return `${displayText} failed because the connection changed. Try again.`;
+    case 'missing-dataverse-endpoint':
+    case 'untrusted-endpoint':
+      return `${displayText} failed. ${describeEndpointRefusal(outcome)}`;
     default:
       return `${displayText} failed. Check .mcs::conn.json and try again.`;
   }
@@ -163,26 +171,12 @@ const readConnectionFile = (workspaceUri: string): ConnectionFile | undefined =>
   }
 };
 
-const readAccountRepairInput = (workspaceUri: string): AccountRepairInput | undefined => {
-  const connection = readConnectionFile(workspaceUri);
-  if (!connection) {
-    return undefined;
-  }
-
+const toAccountRepairInput = (connection: ConnectionFile): AccountRepairInput | undefined => {
   const {
     accountInfo,
     dataverseEndpoint,
   } = connection.syncInfo;
   if (!accountInfo || !dataverseEndpoint) {
-    return undefined;
-  }
-
-  try {
-    const endpoint = Uri.parse(dataverseEndpoint, true);
-    if (endpoint.scheme !== 'https' || !endpoint.authority) {
-      return undefined;
-    }
-  } catch {
     return undefined;
   }
 
@@ -221,36 +215,61 @@ const updateConnectionFileIfUnchanged = (
   }
 };
 
-export const persistWorkspaceAccountBinding = (
-  syncInfo: AgentSyncInfo,
-  workspaceUri: string,
-  accountInfo: AccountInfo,
-  expectedConnectionContents: string
-): void => {
+const updatePersistedAccountInfo = (connectionData: Record<string, unknown>, update: (accountData: Record<string, unknown>) => void): boolean => {
+  const accountData = connectionData.AccountInfo;
+  if (!accountData || typeof accountData !== 'object' || Array.isArray(accountData)) {
+    return false;
+  }
+
+  update(accountData as Record<string, unknown>);
+  return true;
+};
+
+const assignAccountIdentity = (accountData: Record<string, unknown>, account: Partial<AccountInfo>): void => {
+  accountData.AccountId = account.accountId;
+  accountData.AccountEmail = account.accountEmail ?? null;
+  if (account.tenantId !== undefined) {
+    accountData.TenantId = account.tenantId;
+  }
+  if (account.clusterCategory !== undefined) {
+    accountData.clusterCategory = account.clusterCategory;
+  }
+};
+
+export interface WorkspaceConnectionUpdate {
+  accountInfo?: AccountInfo;
+  dataverseEndpoint?: string;
+  agentManagementEndpoint?: string;
+}
+
+export const persistWorkspaceConnection = (syncInfo: AgentSyncInfo, workspaceUri: string, update: WorkspaceConnectionUpdate, expectedConnectionContents: string): void => {
+  const { accountInfo, dataverseEndpoint, agentManagementEndpoint } = update;
   const persisted = updateConnectionFileIfUnchanged(workspaceUri, expectedConnectionContents, connectionData => {
-    const persistedAccountInfo = connectionData.AccountInfo;
-    if (!persistedAccountInfo || typeof persistedAccountInfo !== 'object' || Array.isArray(persistedAccountInfo)) {
+    if (accountInfo && !updatePersistedAccountInfo(connectionData, accountData => assignAccountIdentity(accountData, accountInfo))) {
       return false;
     }
-
-    const accountData = persistedAccountInfo as Record<string, unknown>;
-    accountData.AccountId = accountInfo.accountId;
-    accountData.AccountEmail = accountInfo.accountEmail ?? null;
-    accountData.TenantId = accountInfo.tenantId;
-    if (accountInfo.clusterCategory !== undefined) {
-      accountData.clusterCategory = accountInfo.clusterCategory;
+    if (dataverseEndpoint) {
+      connectionData.DataverseEndpoint = dataverseEndpoint;
+    }
+    if (agentManagementEndpoint) {
+      connectionData.AgentManagementEndpoint = agentManagementEndpoint;
     }
     return true;
   });
   if (persisted !== 'updated') {
-    throw new Error('Could not save the selected account because .mcs::conn.json changed during Refresh.');
+    throw new Error('Could not save the connection because .mcs::conn.json changed during Refresh.');
   }
 
-  syncInfo.accountInfo = { ...accountInfo };
+  if (accountInfo) {
+    syncInfo.accountInfo = { ...accountInfo };
+  }
+  if (dataverseEndpoint) {
+    syncInfo.dataverseEndpoint = dataverseEndpoint;
+  }
+  if (agentManagementEndpoint) {
+    syncInfo.agentManagementEndpoint = agentManagementEndpoint;
+  }
 };
-
-export const captureWorkspaceConnectionSnapshot = (workspaceUri: string): string | undefined =>
-  readConnectionFile(workspaceUri)?.contents;
 
 export const getAllWorkspaces = (): CopilotStudioWorkspace[] => workspaceCache;
 
@@ -547,12 +566,14 @@ const reconcileAutomaticAccountRepairs = (workspaces: CopilotStudioWorkspace[]):
   }
 };
 
-export function refreshSyncInfoFromConnection(
-  syncInfo: AgentSyncInfo,
-  workspaceUri: string
-): AgentSyncInfo | undefined {
-  const connection = readConnectionFile(workspaceUri)?.syncInfo;
-  if (!connection?.accountInfo || !connection.solutionVersions) {
+export interface WorkspaceConnection {
+  syncInfo: AgentSyncInfo;
+  contents: string;
+}
+
+export function readWorkspaceConnection(syncInfo: AgentSyncInfo, workspaceUri: string): WorkspaceConnection | undefined {
+  const connection = readConnectionFile(workspaceUri);
+  if (!connection?.syncInfo.accountInfo || !connection.syncInfo.solutionVersions) {
     return undefined;
   }
 
@@ -565,17 +586,20 @@ export function refreshSyncInfoFromConnection(
     environmentDisplayName,
     environmentId,
     solutionVersions,
-  } = connection;
+  } = connection.syncInfo;
   return {
-    ...syncInfo,
-    dataverseEndpoint: dataverseEndpoint ?? '',
-    agentManagementEndpoint: agentManagementEndpoint ?? '',
-    environmentId: environmentId ?? '',
-    environmentDisplayName,
-    agentId,
-    componentCollectionId,
-    accountInfo,
-    solutionVersions,
+    contents: connection.contents,
+    syncInfo: {
+      ...syncInfo,
+      dataverseEndpoint: dataverseEndpoint ?? '',
+      agentManagementEndpoint: agentManagementEndpoint ?? '',
+      environmentId: environmentId ?? '',
+      environmentDisplayName,
+      agentId,
+      componentCollectionId,
+      accountInfo,
+      solutionVersions,
+    },
   };
 }
 
@@ -799,14 +823,9 @@ const persistTenantId = (
   tenantId: string,
   canPersist: () => boolean
 ): AccountRepairOutcome => {
-  const persisted = updateConnectionFileIfUnchanged(workspaceUri, input.connectionContents, connectionData => {
-    const accountInfo = connectionData.AccountInfo;
-    if (!accountInfo || typeof accountInfo !== 'object' || Array.isArray(accountInfo)) {
-      return false;
-    }
-    (accountInfo as Record<string, unknown>).TenantId = tenantId;
-    return true;
-  }, canPersist);
+  const persisted = updateConnectionFileIfUnchanged(workspaceUri, input.connectionContents, connectionData => updatePersistedAccountInfo(connectionData, accountData => {
+    accountData.TenantId = tenantId;
+  }), canPersist);
   if (persisted === 'stale') {
     return 'stale';
   }
@@ -832,7 +851,15 @@ export async function repairAccountInfo(
   if (!canPersist()) {
     return 'stale';
   }
-  const input = readAccountRepairInput(workspaceUri);
+  const connection = readConnectionFile(workspaceUri);
+  if (!connection) {
+    return 'failed';
+  }
+  const endpointRefusal = getEndpointRefusal(connection.syncInfo.dataverseEndpoint, connection.syncInfo.agentManagementEndpoint);
+  if (endpointRefusal) {
+    return endpointRefusal;
+  }
+  const input = toAccountRepairInput(connection);
   if (!input) {
     return 'failed';
   }
@@ -899,20 +926,7 @@ export async function repairAccountInfo(
   }
 
   const derivedTenantId = extractTenantId(selectedAccount.accountId);
-  const persisted = updateConnectionFileIfUnchanged(workspaceUri, input.connectionContents, connectionData => {
-    const accountInfo = connectionData.AccountInfo;
-    if (!accountInfo || typeof accountInfo !== 'object' || Array.isArray(accountInfo)) {
-      return false;
-    }
-
-    const persistedAccountInfo = accountInfo as Record<string, unknown>;
-    persistedAccountInfo.AccountId = selectedAccount.accountId;
-    persistedAccountInfo.AccountEmail = selectedAccount.accountEmail ?? null;
-    if (derivedTenantId) {
-      persistedAccountInfo.TenantId = derivedTenantId;
-    }
-    return true;
-  }, canPersist);
+  const persisted = updateConnectionFileIfUnchanged(workspaceUri, input.connectionContents, connectionData => updatePersistedAccountInfo(connectionData, accountData => assignAccountIdentity(accountData, { accountId: selectedAccount.accountId, accountEmail: selectedAccount.accountEmail, tenantId: derivedTenantId })), canPersist);
   if (persisted === 'stale') {
     return 'stale';
   }
@@ -932,20 +946,9 @@ export async function repairAccountInfo(
   return 'repaired';
 }
 
-export async function tryRepairAccountInfo(
-  syncInfo: AgentSyncInfo,
-  workspaceUri: string,
-  deps?: Partial<AccountRepairDeps>,
-  interactive: boolean = true,
-  includeAllAccounts: boolean = false
-): Promise<boolean> {
-  const outcome = await repairAccountInfo(syncInfo, workspaceUri, deps, interactive, includeAllAccounts);
-  return outcome === 'repaired' || outcome === 'already-bound';
-}
-
 export async function chooseAccountForWorkspace(syncInfo: AgentSyncInfo, workspaceUri: string, deps?: Partial<AccountRepairDeps>): Promise<boolean> {
   const outcome = await repairAccountInfo(syncInfo, workspaceUri, deps, true, true);
-  if (outcome === 'repaired' || outcome === 'already-bound') {
+  if (isAccountBound(outcome)) {
     return true;
   }
   if (outcome !== 'ambiguous') {
