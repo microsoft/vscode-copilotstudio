@@ -232,7 +232,7 @@ function getSynchronizer(ws: CopilotStudioWorkspace): WorkspaceSynchronizer {
         async () => {
           const workspace = currentWorkspace;
           const response = await sync(workspace, "previewing changes", LspMethods.GET_REMOTE_CHANGES, true);
-          replaceRemoteChanges(workspace.workspaceUri, response.localChanges);
+          await replaceRemoteChanges(workspace.workspaceUri, response.localChanges);
         },
         SyncState.Fetching
       );

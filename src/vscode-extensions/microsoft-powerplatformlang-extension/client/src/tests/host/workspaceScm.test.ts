@@ -66,6 +66,19 @@ describe('workspaceScm: remote changes from Preview', () => {
 	const reattachedSyncInfo = { ...staleSyncInfo, dataverseEndpoint: 'https://orgdd8356c3.crm.dynamics.com', agentManagementEndpoint: 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/' };
 	const remoteChange: Change = { name: 'Greeting', schemaName: 'cre98_agent.topic.Greeting', uri: `${workspaceUri}/topics/Greeting.mcs.yml`, changeType: ChangeType.Update, changeKind: 'Topic' };
 
+	const arrange = (sendRequest: (method: string, request: RemoteApiRequest) => Promise<unknown>) => {
+		replace(localWorkspacesModule as any, 'hasConnectionFileInWorkspace', () => true);
+		replace(localWorkspacesModule as any, 'repairAccountInfo', async () => 'already-bound');
+		replace(localWorkspacesModule as any, 'readWorkspaceConnection', () => ({ syncInfo: reattachedSyncInfo, contents: 'connection' }));
+		replace(lspClientModule as any, 'buildLspRequestPayload', async (syncInfo: AgentSyncInfo) => ({ accountInfo: syncInfo.accountInfo, environmentInfo: { dataverseUrl: syncInfo.dataverseEndpoint, agentManagementUrl: syncInfo.agentManagementEndpoint } }));
+		replace(lspClientModule as any, 'lspClient', { sendRequest });
+		replace(logger as any, 'logInfo', () => undefined);
+	};
+
+	const createWorkspace = (syncInfo: AgentSyncInfo) => ({ workspaceUri, displayName: 'Agent', description: '', type: WorkspaceType.Agent, syncInfo } as CopilotStudioWorkspace);
+
+	const remoteChangeNames = () => getWorkspaceChanges(workspaceUri)?.remoteChanges.map(resource => resource.schemaName);
+
 	afterEach(async () => {
 		await refreshWorkspaces([], context);
 		removeSynchronizer(workspaceUri);
@@ -74,27 +87,47 @@ describe('workspaceScm: remote changes from Preview', () => {
 
 	test('keeps the changes Preview fetched from the reattached endpoints without fetching them again', async () => {
 		const remoteChangeEndpoints: string[] = [];
-		replace(localWorkspacesModule as any, 'hasConnectionFileInWorkspace', () => true);
-		replace(localWorkspacesModule as any, 'repairAccountInfo', async () => 'already-bound');
-		replace(localWorkspacesModule as any, 'readWorkspaceConnection', () => ({ syncInfo: reattachedSyncInfo, contents: 'connection' }));
-		replace(lspClientModule as any, 'buildLspRequestPayload', async (syncInfo: AgentSyncInfo) => ({ accountInfo: syncInfo.accountInfo, environmentInfo: { dataverseUrl: syncInfo.dataverseEndpoint, agentManagementUrl: syncInfo.agentManagementEndpoint } }));
-		replace(lspClientModule as any, 'lspClient', {
-			sendRequest: async (method: string, request: RemoteApiRequest) => {
-				if (method !== LspMethods.GET_REMOTE_CHANGES) {
-					return { localChanges: [] };
-				}
-				remoteChangeEndpoints.push(request.environmentInfo.dataverseUrl);
-				return { localChanges: request.environmentInfo.dataverseUrl === reattachedSyncInfo.dataverseEndpoint ? [remoteChange] : [] };
-			},
+		arrange(async (method, request) => {
+			if (method !== LspMethods.GET_REMOTE_CHANGES) {
+				return { localChanges: [] };
+			}
+			remoteChangeEndpoints.push(request.environmentInfo.dataverseUrl);
+			return { localChanges: request.environmentInfo.dataverseUrl === reattachedSyncInfo.dataverseEndpoint ? [remoteChange] : [] };
 		});
-		replace(logger as any, 'logInfo', () => undefined);
-		const workspace = { workspaceUri, displayName: 'Agent', description: '', type: WorkspaceType.Agent, syncInfo: staleSyncInfo } as CopilotStudioWorkspace;
+		const workspace = createWorkspace(staleSyncInfo);
 		await refreshWorkspaces([workspace], context);
 
 		await getOrAddSynchronizer(workspace).fetch();
 
 		assert.deepStrictEqual(remoteChangeEndpoints, [staleSyncInfo.dataverseEndpoint, reattachedSyncInfo.dataverseEndpoint]);
-		assert.deepStrictEqual(getWorkspaceChanges(workspaceUri)?.remoteChanges.map(resource => resource.schemaName), [remoteChange.schemaName]);
+		assert.deepStrictEqual(remoteChangeNames(), [remoteChange.schemaName]);
+	});
+
+	test('keeps the changes Preview fetched while change tracking is still being set up, even when its initial lookup fails', async () => {
+		let releaseInitialLocalDiff: () => void = () => undefined;
+		const initialLocalDiff = new Promise<void>(resolve => { releaseInitialLocalDiff = resolve; });
+		let remoteLookups = 0;
+		arrange(async method => {
+			if (method !== LspMethods.GET_REMOTE_CHANGES) {
+				await initialLocalDiff;
+				return { localChanges: [] };
+			}
+			remoteLookups++;
+			if (remoteLookups > 1) {
+				throw new Error('initial remote lookup failed');
+			}
+			return { localChanges: [remoteChange] };
+		});
+		const workspace = createWorkspace(reattachedSyncInfo);
+		const setup = refreshWorkspaces([workspace], context);
+
+		const preview = getOrAddSynchronizer(workspace).fetch();
+		await new Promise(resolve => setTimeout(resolve, 20));
+		releaseInitialLocalDiff();
+		await Promise.all([setup, preview]);
+
+		assert.strictEqual(remoteLookups, 2);
+		assert.deepStrictEqual(remoteChangeNames(), [remoteChange.schemaName]);
 	});
 });
 

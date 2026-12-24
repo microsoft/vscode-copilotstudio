@@ -123,8 +123,13 @@ export function getWorkspaceChanges(workspaceUri: string): { localChanges: Resou
   };
 }
 
-/** Replaces the cached remote changes with the changes Preview already fetched, without another request. */
-export function replaceRemoteChanges(workspaceUri: string, changes: Change[]): void {
+const waitForChangeTrackingSetup = async (workspaceUri: string): Promise<void> => {
+  await workspaceSetupPromises.get(workspaceUri)?.catch(() => undefined);
+};
+
+/** Replaces the cached remote changes with the changes Preview already fetched, once any pending change tracking setup has finished. */
+export async function replaceRemoteChanges(workspaceUri: string, changes: Change[]): Promise<void> {
+  await waitForChangeTrackingSetup(workspaceUri);
   const scmInstance = workspaceMap.get(workspaceUri);
   if (scmInstance) {
     scmInstance.setRemoteChanges(changes);
@@ -267,11 +272,7 @@ export function pullsBeforePush(type: WorkspaceType): boolean {
 
 export async function pushNewWorkspace(context: ExtensionContext, ws: CopilotStudioWorkspace, draftConnectionReferenceWorkflows = false, approvedEnvironmentVariableOverwrites?: string[]) {
   removeSynchronizer(ws.workspaceUri);
-
-  const pendingSetup = workspaceSetupPromises.get(ws.workspaceUri);
-  if (pendingSetup) {
-    await pendingSetup.catch(() => { });
-  }
+  await waitForChangeTrackingSetup(ws.workspaceUri);
 
   const staleTracking = workspaceMap.get(ws.workspaceUri);
   if (staleTracking) {
