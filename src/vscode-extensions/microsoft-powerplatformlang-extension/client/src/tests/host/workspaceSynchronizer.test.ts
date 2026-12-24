@@ -712,7 +712,7 @@ describe('workspaceSynchronizer: workspace binding', () => {
 	});
 });
 
-describe('workspaceSynchronizer: environment chosen by Reattach', () => {
+describe('workspaceSynchronizer: account or environment chosen for Refresh', () => {
 	const organization = 'https://orgdd8356c3.crm.dynamics.com';
 	const gateway = 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/';
 	const untrusted = 'https://attacker.example/';
@@ -726,6 +726,7 @@ describe('workspaceSynchronizer: environment chosen by Reattach', () => {
 		SolutionVersions: { SolutionVersions: { msdyn_RelevanceSearch: '1.0.3482.1' }, CopilotStudioSolutionVersion: '2026.8.2.21776719' },
 		AgentManagementEndpoint: gateway,
 	};
+	const previousAccount = { AccountId: 'oid.5cae182f-63ff-49f9-9f35-3acc2724e738', TenantId: '5cae182f-63ff-49f9-9f35-3acc2724e738', AccountEmail: 'previous@fabrikam.com', clusterCategory: null };
 	let folders: string[] = [];
 	let payloadSyncInfos: AgentSyncInfo[] = [];
 	let pullCount = 0;
@@ -734,11 +735,10 @@ describe('workspaceSynchronizer: environment chosen by Reattach', () => {
 
 	const readConnection = (workspace: CopilotStudioWorkspace) => JSON.parse(fs.readFileSync(connectionPath(workspace), 'utf-8'));
 
-	const changeConnectionElsewhere = (workspace: CopilotStudioWorkspace) => fs.writeFileSync(connectionPath(workspace), JSON.stringify({ ...readConnection(workspace), EnvironmentDisplayName: 'Changed elsewhere' }), 'utf-8');
-
-	const assertConnectionKeptAsChangedElsewhere = (workspace: CopilotStudioWorkspace) => {
-		const persisted = readConnection(workspace);
-		assert.deepStrictEqual([persisted.DataverseEndpoint, persisted.EnvironmentDisplayName], [untrusted, 'Changed elsewhere']);
+	const changeConnectionElsewhere = (workspace: CopilotStudioWorkspace) => {
+		const changed = { ...readConnection(workspace), EnvironmentDisplayName: 'Changed elsewhere' };
+		fs.writeFileSync(connectionPath(workspace), JSON.stringify(changed), 'utf-8');
+		return changed;
 	};
 
 	const createAgent = (connectionOverrides: Record<string, unknown>): CopilotStudioWorkspace => {
@@ -767,6 +767,8 @@ describe('workspaceSynchronizer: environment chosen by Reattach', () => {
 	};
 
 	const refreshFrom = (workspace: CopilotStudioWorkspace, chosenEnvironment: EnvironmentInfo = environment) => sync(workspace, 'Refresh', LspMethods.SYNC_PULL, true, true, true, false, false, true, account, false, { environment: chosenEnvironment });
+
+	const refreshAs = (workspace: CopilotStudioWorkspace) => sync(workspace, 'Refresh', LspMethods.SYNC_PULL, true, true, true, false, false, true, account);
 
 	afterEach(() => {
 		restoreReplaced();
@@ -808,42 +810,73 @@ describe('workspaceSynchronizer: environment chosen by Reattach', () => {
 		assert.strictEqual(readConnection(workspace).DataverseEndpoint, untrusted);
 	});
 
-	test('does not overwrite a connection changed while the pull was running', async () => {
-		const workspace = createAgent({ DataverseEndpoint: untrusted });
-		arrange(async () => {
-			changeConnectionElsewhere(workspace);
-			return { localChanges: [] };
+	test('saves an account chosen without an environment once the pull succeeds', async () => {
+		arrange();
+		const workspace = createAgent({ AccountInfo: previousAccount });
+
+		await refreshAs(workspace);
+
+		const persisted = readConnection(workspace);
+		assert.deepStrictEqual([persisted.AccountInfo.AccountId, persisted.AccountInfo.AccountEmail, persisted.DataverseEndpoint, persisted.AgentManagementEndpoint], [account.accountId, account.accountEmail, organization, gateway]);
+		assert.strictEqual(workspace.syncInfo?.accountInfo.accountId, account.accountId);
+	});
+
+	test('resolves a missing gateway for an account chosen without an environment and saves both in one write', async () => {
+		arrange();
+		replace(require('../../sync/localWorkspaces'), 'resolveAgentManagementEndpoint', async () => gateway);
+		const workspace = createAgent({ AccountInfo: previousAccount, AgentManagementEndpoint: null });
+
+		await refreshAs(workspace);
+
+		assert.strictEqual(payloadSyncInfos[0].agentManagementEndpoint, gateway);
+		const persisted = readConnection(workspace);
+		assert.deepStrictEqual([persisted.AccountInfo.AccountId, persisted.AgentManagementEndpoint], [account.accountId, gateway]);
+	});
+
+	for (const [chosen, connectionOverrides, refresh] of [
+		['environment', { DataverseEndpoint: untrusted }, refreshFrom],
+		['account', { AccountInfo: previousAccount }, refreshAs],
+	] as const) {
+		test(`does not overwrite a connection changed while the pull for a chosen ${chosen} was running`, async () => {
+			const workspace = createAgent(connectionOverrides);
+			let changed: unknown;
+			arrange(async () => {
+				changed = changeConnectionElsewhere(workspace);
+				return { localChanges: [] };
+			});
+
+			await assert.rejects(() => refresh(workspace), /changed during Refresh/);
+
+			assert.deepStrictEqual(readConnection(workspace), changed);
 		});
 
-		await assert.rejects(() => refreshFrom(workspace), /changed during Refresh/);
+		test(`does not retry a chosen ${chosen} against a connection changed while the user resolved a conflict`, async () => {
+			const workspace = createAgent(connectionOverrides);
+			let changed: unknown;
+			arrange(async () => { throw new LspRequestError(LSP_UNPUSHED_LOCAL_CHANGES, 'The workspace holds unpushed local changes.'); });
+			replace(vscode.window as any, 'showWarningMessage', async () => {
+				changed = changeConnectionElsewhere(workspace);
+				return 'Replace local changes';
+			});
 
-		assertConnectionKeptAsChangedElsewhere(workspace);
-	});
+			await assert.rejects(() => refresh(workspace), /Refresh failed because the connection changed/);
 
-	test('does not retry against a connection changed while the user resolved a conflict', async () => {
-		const workspace = createAgent({ DataverseEndpoint: untrusted });
-		arrange(async () => { throw new LspRequestError(LSP_UNPUSHED_LOCAL_CHANGES, 'The workspace holds unpushed local changes.'); });
-		replace(vscode.window as any, 'showWarningMessage', async () => {
-			changeConnectionElsewhere(workspace);
-			return 'Replace local changes';
+			assert.strictEqual(pullCount, 1);
+			assert.deepStrictEqual(readConnection(workspace), changed);
 		});
 
-		await assert.rejects(() => refreshFrom(workspace), /Refresh failed because the connection changed/);
+		test(`does not retry a chosen ${chosen} against a connection changed while the user signed in again`, async () => {
+			const workspace = createAgent(connectionOverrides);
+			let changed: unknown;
+			arrange(async () => { throw new Error('UserNotMemberOfOrg'); });
+			replace(require('../../clients/account'), 'resetAccount', () => { changed = changeConnectionElsewhere(workspace); });
 
-		assert.strictEqual(pullCount, 1);
-		assertConnectionKeptAsChangedElsewhere(workspace);
-	});
+			await assert.rejects(() => refresh(workspace), /Refresh failed because the connection changed/);
 
-	test('does not retry against a connection changed while the user signed in again', async () => {
-		const workspace = createAgent({ DataverseEndpoint: untrusted });
-		arrange(async () => { throw new Error('UserNotMemberOfOrg'); });
-		replace(require('../../clients/account'), 'resetAccount', () => changeConnectionElsewhere(workspace));
-
-		await assert.rejects(() => refreshFrom(workspace), /Refresh failed because the connection changed/);
-
-		assert.strictEqual(pullCount, 1);
-		assertConnectionKeptAsChangedElsewhere(workspace);
-	});
+			assert.strictEqual(pullCount, 1);
+			assert.deepStrictEqual(readConnection(workspace), changed);
+		});
+	}
 
 	for (const [description, connectionOverrides, message] of [
 		['the untrusted endpoint', { DataverseEndpoint: untrusted }, UNTRUSTED_ENDPOINT_MESSAGE],

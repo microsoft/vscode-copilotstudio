@@ -248,11 +248,11 @@ export const persistWorkspaceConnection = (syncInfo: AgentSyncInfo, workspaceUri
     if (accountInfo && !updatePersistedAccountInfo(connectionData, accountData => assignAccountIdentity(accountData, accountInfo))) {
       return false;
     }
-    if (dataverseEndpoint) {
-      connectionData.DataverseEndpoint = dataverseEndpoint;
+    if (dataverseEndpoint !== undefined) {
+      connectionData.DataverseEndpoint = blankToUndefined(dataverseEndpoint) ?? null;
     }
-    if (agentManagementEndpoint) {
-      connectionData.AgentManagementEndpoint = agentManagementEndpoint;
+    if (agentManagementEndpoint !== undefined) {
+      connectionData.AgentManagementEndpoint = blankToUndefined(agentManagementEndpoint) ?? null;
     }
     return true;
   });
@@ -263,11 +263,11 @@ export const persistWorkspaceConnection = (syncInfo: AgentSyncInfo, workspaceUri
   if (accountInfo) {
     syncInfo.accountInfo = { ...accountInfo };
   }
-  if (dataverseEndpoint) {
-    syncInfo.dataverseEndpoint = dataverseEndpoint;
+  if (dataverseEndpoint !== undefined) {
+    syncInfo.dataverseEndpoint = blankToUndefined(dataverseEndpoint) ?? '';
   }
-  if (agentManagementEndpoint) {
-    syncInfo.agentManagementEndpoint = agentManagementEndpoint;
+  if (agentManagementEndpoint !== undefined) {
+    syncInfo.agentManagementEndpoint = blankToUndefined(agentManagementEndpoint) ?? '';
   }
 };
 
@@ -754,6 +754,9 @@ const resolveAgentManagementUrl = async (environmentId: string, accountInfo: Acc
 
   return undefined;
 };
+
+/** Resolves the Copilot Studio endpoint of the sync info's environment without reading or writing .mcs/conn.json. */
+export const resolveAgentManagementEndpoint = async ({ accountInfo, environmentId }: AgentSyncInfo, lookups: EnvironmentLookup[] = DEFAULT_ENVIRONMENT_LOOKUPS): Promise<string | undefined> => environmentId ? await resolveAgentManagementUrl(environmentId, accountInfo, lookups) : undefined;
 
 export interface AccountRepairDeps {
   findAccounts: (tenantId?: string) => StoredAccountSummary[];

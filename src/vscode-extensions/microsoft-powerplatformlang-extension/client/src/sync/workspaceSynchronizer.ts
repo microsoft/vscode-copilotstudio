@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { resetAccount, hasUsableTenantId, isIdentityUnbound, resolveAccountIdentity } from '../clients/account';
 import { AccountInfo, EnvironmentInfo, SyncRequest, SyncResponse, WorkflowResponse, AIPromptResponse } from '../types';
-import { CopilotStudioWorkspace, getAccountRepairFailureMessage, isAccountBound, persistWorkspaceConnection, readWorkspaceConnection, repairAccountInfo, tryRepairAgentManagementEndpoint, WorkspaceType } from './localWorkspaces';
+import { CopilotStudioWorkspace, getAccountRepairFailureMessage, isAccountBound, persistWorkspaceConnection, readWorkspaceConnection, repairAccountInfo, resolveAgentManagementEndpoint, tryRepairAgentManagementEndpoint, WorkspaceType } from './localWorkspaces';
 import { uploadKnowledgeFiles } from '../knowledgeFiles/uploadKnowledgeFiles';
 import { virtualKnowledgeFileSystemProvider } from '../knowledgeFiles/virtualKnowledgeFile';
 import { knowledgeTreeDataProvider } from '../knowledgeFiles/knowledgeFileTree';
@@ -280,11 +280,12 @@ export async function sync(workspace: CopilotStudioWorkspace, displayText: strin
 
   const { syncInfo } = connection;
   const { environment, connectionSnapshot = connection.contents } = remoteChanges;
-  if (environment && (environment.environmentId !== syncInfo.environmentId || connection.contents !== connectionSnapshot)) {
+  const persistsConnection = accountOverride !== undefined || environment !== undefined;
+  if ((environment && environment.environmentId !== syncInfo.environmentId) || (persistsConnection && connection.contents !== connectionSnapshot)) {
     throw new Error(`${displayText} failed because the connection changed. Try again.`);
   }
 
-  const requestSyncInfo = accountOverride || environment
+  const requestSyncInfo = persistsConnection
     ? {
       ...syncInfo,
       ...(environment ? { dataverseEndpoint: environment.dataverseUrl, agentManagementEndpoint: environment.agentManagementUrl } : {}),
@@ -307,7 +308,11 @@ export async function sync(workspace: CopilotStudioWorkspace, displayText: strin
   // On-demand repair: resolve missing agentManagementEndpoint from BAP single-environment lookup.
   // PAC-cloned workspaces may have null endpoint when user lacks PP admin role.
   if (!requestSyncInfo.agentManagementEndpoint) {
-    await tryRepairAgentManagementEndpoint(requestSyncInfo, workspaceUri);
+    if (persistsConnection) {
+      requestSyncInfo.agentManagementEndpoint = await resolveAgentManagementEndpoint(requestSyncInfo) ?? '';
+    } else {
+      await tryRepairAgentManagementEndpoint(requestSyncInfo, workspaceUri);
+    }
   }
 
   const { accountInfo, agentManagementEndpoint, dataverseEndpoint, environmentId } = requestSyncInfo;
@@ -343,8 +348,8 @@ export async function sync(workspace: CopilotStudioWorkspace, displayText: strin
       : await vscode.window.withProgress({ location: vscode.ProgressLocation.SourceControl }, async () => {
         return await lspClient.sendRequest<SyncResponse>(methodName, request);
       });
-    if (environment) {
-      persistWorkspaceConnection(syncInfo, workspaceUri, { accountInfo: accountOverride ? request.accountInfo : undefined, dataverseEndpoint: requestSyncInfo.dataverseEndpoint, agentManagementEndpoint: requestSyncInfo.agentManagementEndpoint }, connectionSnapshot);
+    if (persistsConnection) {
+      persistWorkspaceConnection(syncInfo, workspaceUri, { accountInfo: accountOverride ? request.accountInfo : undefined, dataverseEndpoint, agentManagementEndpoint }, connectionSnapshot);
     }
     const durationMs = Date.now() - startTime;
     const workflowErrorsFound = logWorkflowIssues(result.workflowResponse, suppressDisabledWorkflowWarnings);

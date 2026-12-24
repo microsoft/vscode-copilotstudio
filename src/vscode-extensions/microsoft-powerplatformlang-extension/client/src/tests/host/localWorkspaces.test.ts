@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { ThemeIcon, Uri } from 'vscode';
-import { getDuplicateDisplayNames, buildAgentIdentityTooltip, isAccountBound, persistWorkspaceConnection, readWorkspaceConnection, repairAccountInfo, tryRepairAgentManagementEndpoint, chooseAccountForWorkspace, getWorkspaceKindLabel, getWorkspaceKindTitle, CopilotStudioWorkspace, WorkspaceType } from '../../sync/localWorkspaces';
+import { getDuplicateDisplayNames, buildAgentIdentityTooltip, isAccountBound, persistWorkspaceConnection, readWorkspaceConnection, repairAccountInfo, resolveAgentManagementEndpoint, tryRepairAgentManagementEndpoint, chooseAccountForWorkspace, getWorkspaceKindLabel, getWorkspaceKindTitle, CopilotStudioWorkspace, WorkspaceType } from '../../sync/localWorkspaces';
 import { AgentSyncInfo } from '../../types';
 import { StoredAccountSummary } from '../../clients/account';
 import logger from '../../services/logger';
@@ -183,6 +183,21 @@ test('persists the chosen environment endpoints together with the selected accou
 	assert.strictEqual(syncInfo.agentManagementEndpoint, 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/');
 	assert.strictEqual(syncInfo.accountInfo.accountId, 'selected-account');
 });
+
+for (const blankEndpoint of ['', ' ']) {
+	test(`clears the saved agent management endpoint when Refresh saves ${JSON.stringify(blankEndpoint)}`, () => {
+		const agentFolder = createWorkspaceFolder(connectionWithAccount({}, { AgentManagementEndpoint: 'https://attacker.example/' }));
+		const syncInfo = { ...makeSyncInfo(), dataverseEndpoint: PAC_CONNECTION_FILE.DataverseEndpoint, agentManagementEndpoint: 'https://attacker.example/' };
+		const connectionSnapshot = readWorkspaceConnection(makeSyncInfo(), Uri.file(agentFolder).toString())?.contents;
+		assert.ok(connectionSnapshot);
+
+		persistWorkspaceConnection(syncInfo, Uri.file(agentFolder).toString(), { agentManagementEndpoint: blankEndpoint }, connectionSnapshot);
+
+		const persisted = readConnectionFile(agentFolder);
+		assert.deepStrictEqual([persisted.AgentManagementEndpoint, persisted.DataverseEndpoint, persisted.AccountInfo], [null, PAC_CONNECTION_FILE.DataverseEndpoint, PAC_CONNECTION_FILE.AccountInfo]);
+		assert.deepStrictEqual([syncInfo.agentManagementEndpoint, syncInfo.dataverseEndpoint], ['', PAC_CONNECTION_FILE.DataverseEndpoint]);
+	});
+}
 
 test('does not overwrite a connection binding changed while Refresh is running', () => {
 	const agentFolder = createWorkspaceFolder(connectionWithAccount({
@@ -1024,6 +1039,32 @@ describe('tryRepairAgentManagementEndpoint', () => {
 		const connection = readConnectionFile(agentFolder);
 		assert.strictEqual(connection.EnvironmentId, 'replacement-environment');
 		assert.strictEqual(connection.AgentManagementEndpoint, null);
+	});
+
+	test('resolveAgentManagementEndpoint looks up the environment with the given account and leaves the connection file alone', async () => {
+		const agentFolder = createWorkspaceFolder({ ...PAC_CONNECTION_FILE, AgentManagementEndpoint: null });
+		const lookups: { environmentId: string; accountId?: string | null }[] = [];
+
+		const endpoint = await resolveAgentManagementEndpoint(makeEndpointSyncInfo(), [async (_clusterCategory, environmentId, _cancellationToken, accountId) => {
+			lookups.push({ environmentId, accountId });
+			return environmentWithEndpoint();
+		}]);
+
+		assert.strictEqual(endpoint, 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/');
+		assert.deepStrictEqual(lookups, [{ environmentId: 'Default-a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountId: 'oid.tenant' }]);
+		assert.strictEqual(readConnectionFile(agentFolder).AgentManagementEndpoint, null);
+	});
+
+	test('resolveAgentManagementEndpoint makes no lookup for a connection without an environment', async () => {
+		let lookupCalls = 0;
+
+		const endpoint = await resolveAgentManagementEndpoint({ ...makeEndpointSyncInfo(), environmentId: '' }, [async () => {
+			lookupCalls++;
+			return environmentWithEndpoint();
+		}]);
+
+		assert.strictEqual(endpoint, undefined);
+		assert.strictEqual(lookupCalls, 0);
 	});
 });
 
