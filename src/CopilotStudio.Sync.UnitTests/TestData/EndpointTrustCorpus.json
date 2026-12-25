@@ -30,6 +30,8 @@
       "https://localhost/",
       "https://127.0.0.1/",
       "https://[::1]/",
+      "https:contoso.crm.dynamics.com",
+      "https:///contoso.crm.dynamics.com/",
       "not a url",
       ""
     ]
@@ -54,6 +56,8 @@
       "https://user@powervamg.us-il106.gateway.prod.island.powerapps.com/",
       "https://contoso.crm.dynamics.com/",
       "https://127.0.0.1/",
+      "https:powervamg.us-il106.gateway.prod.island.powerapps.com",
+      "https:///powervamg.us-il106.gateway.prod.island.powerapps.com/",
       "not a url",
       ""
     ]

@@ -4,6 +4,8 @@ const DATAVERSE_HOST_PATTERN = /^(?:[a-z0-9-]+\.)+(?:crmtest\.dynamics\.com|crm\
 
 const AGENT_MANAGEMENT_HOST_PATTERN = /^(?:[a-z0-9-]+\.)*island\.(?:powerapps\.com|powerapps\.us|powerapps\.cn|appsplatform\.us)$/;
 
+const EXPLICIT_HTTPS_AUTHORITY_PATTERN = /^https:\/\/([a-z0-9.-]+)(?::443)?(?=[/?#]|$)/i;
+
 const REATTACH_REMEDY = "Run 'Copilot Studio: Reattach' on the agent to connect it, and the component collections it references, to its environment again.";
 
 export const UNTRUSTED_ENDPOINT_MESSAGE = `The agent's Dataverse or Copilot Studio endpoint is not a trusted Microsoft host, so no access token was requested for it. ${REATTACH_REMEDY}`;
@@ -25,14 +27,7 @@ export class UntrustedEndpointError extends Error {
   }
 }
 
-const trustedHostOf = (endpoint: string | undefined): string => {
-  try {
-    const url = new URL(endpoint ?? '');
-    return url.protocol === 'https:' && !url.username && !url.password && !url.port ? url.hostname.replace(/\.$/, '') : '';
-  } catch {
-    return '';
-  }
-};
+const trustedHostOf = (endpoint: string | undefined): string => EXPLICIT_HTTPS_AUTHORITY_PATTERN.exec(endpoint ?? '')?.[1].toLowerCase().replace(/\.$/, '') ?? '';
 
 /** Returns whether the endpoint is an HTTPS Dataverse organization host that may receive an access token. */
 export const isTrustedDataverseEndpoint = (endpoint: string | undefined): boolean => DATAVERSE_HOST_PATTERN.test(trustedHostOf(endpoint));

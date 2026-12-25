@@ -44,6 +44,24 @@ describe('endpointTrust', () => {
 		}
 	});
 
+	test('refuses an endpoint whose authority authentication would not read as the trusted host', () => {
+		for (const host of ['contoso.crm.dynamics.com', 'powervamg.us-il106.gateway.prod.island.powerapps.com']) {
+			const malformedEndpoints = [
+				`https:\\\\${host}/`,
+				`https:/\\${host}/`,
+				` https://${host}/`,
+				`https://${host.replace('.', '\t.')}/`,
+				`https://${host}\\@attacker.example/`,
+				`https://${host.replaceAll('.', '\uFF0E')}/`,
+				`https://${host.replace('.', '%2e')}/`,
+				`https://${host}:0443/`,
+			];
+			for (const endpoint of malformedEndpoints) {
+				assert.ok(!isTrustedDataverseEndpoint(endpoint) && !isTrustedAgentManagementEndpoint(endpoint), JSON.stringify(endpoint));
+			}
+		}
+	});
+
 	test('assertTrustedEndpoints allows a trusted organization with a trusted, unset or blank gateway', () => {
 		assert.doesNotThrow(() => assertTrustedEndpoints(ORGANIZATION, GATEWAY));
 		assert.doesNotThrow(() => assertTrustedEndpoints(ORGANIZATION, undefined));
@@ -85,6 +103,7 @@ describe('endpointTrust', () => {
 		await assert.rejects(() => buildLspRequestPayload(syncInfo), UNTRUSTED_REFUSAL);
 		await assert.rejects(() => buildLspRequestPayload({ ...syncInfo, dataverseEndpoint: ATTACKER, agentManagementEndpoint: GATEWAY }), UNTRUSTED_REFUSAL);
 		await assert.rejects(() => buildLspRequestPayload({ ...syncInfo, dataverseEndpoint: '', agentManagementEndpoint: GATEWAY }), MISSING_DATAVERSE_REFUSAL);
+		await assert.rejects(() => buildLspRequestPayload({ ...syncInfo, dataverseEndpoint: 'https:contoso.crm.dynamics.com', agentManagementEndpoint: GATEWAY }), UNTRUSTED_REFUSAL);
 		await assert.rejects(() => buildLspRequestPayload(undefined, environmentInfo), UNTRUSTED_REFUSAL);
 		assert.deepStrictEqual(tokenRequests, []);
 	});
