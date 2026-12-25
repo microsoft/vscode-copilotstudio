@@ -8,6 +8,7 @@ import { CoreServicesClusterCategory, LspMethods } from '../../constants';
 import { ReadOnlyComponentCause, ReadOnlyComponentInfo } from '../../types';
 import logger, { prepareLogData } from '../../services/logger';
 import { AuthError } from '../../clients/account';
+import { UntrustedEndpointError } from '../../utils/endpointTrust';
 
 const createWorkspace = (clusterCategory: CoreServicesClusterCategory, folder = '/agents/contoso', agentId = 'agent-1'): CopilotStudioWorkspace => ({
 	workspaceUri: vscode.Uri.file(folder).toString(),
@@ -326,6 +327,24 @@ describe('read-only components', () => {
 
 			assert.deepStrictEqual(requests.map(entry => entry.request).sort((left, right) => left.workspaceUri.localeCompare(right.workspaceUri)), [{ workspaceUri: notConnected.workspaceUri, connection: undefined }, { workspaceUri: signedOut.workspaceUri, connection: undefined }]);
 			assert.deepStrictEqual(listedComponentNames(provider), ['TransferCall', 'TransferCall']);
+		} finally {
+			provider.dispose();
+		}
+	});
+
+	test('a workspace whose connection names an untrusted endpoint is listed from its local copy without a connection', async () => {
+		const untrusted = createWorkspace(CoreServicesClusterCategory.Prod, '/agents/untrusted');
+		lspModule.buildLspRequestPayload = async () => {
+			throw new UntrustedEndpointError('untrusted-endpoint');
+		};
+		listed = [legacy];
+		const provider = new ReadOnlyComponentTreeDataProvider(createWorkspaceSource(() => [untrusted]));
+
+		try {
+			await reconcileReadOnlyListings(createContext(), [untrusted]);
+
+			assert.deepStrictEqual(requests.map(entry => entry.request), [{ workspaceUri: untrusted.workspaceUri, connection: undefined }]);
+			assert.deepStrictEqual(listedComponentNames(provider), ['TransferCall']);
 		} finally {
 			provider.dispose();
 		}

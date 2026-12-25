@@ -33,9 +33,9 @@ internal sealed class LspDataverseHttpClientAccessor : IDataverseHttpClientAcces
 
     public HttpClient CreateClient()
     {
-        var uri = _dataverseUri.Value
+        var uri = SyncEndpointTrust.RequireTrustedDataverseEndpoint(_dataverseUri.Value
             ?? throw new InvalidOperationException(
-                "Dataverse URL not set. Call SetDataverseUrl() before CreateClient().");
+                "Dataverse URL not set. Call SetDataverseUrl() before CreateClient()."));
 
 #pragma warning disable CA2000 // handler is disposed by HttpClient (disposeHandler: true)
         var handler = new BearerTokenHandler(_authProvider, uri);
@@ -61,6 +61,7 @@ internal sealed class LspDataverseHttpClientAccessor : IDataverseHttpClientAcces
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
+            SyncEndpointTrust.RequireDataverseOrigin(request.RequestUri, _audience);
             var token = await _authProvider.AcquireTokenAsync(_audience, cancellationToken)
                 .ConfigureAwait(false);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);

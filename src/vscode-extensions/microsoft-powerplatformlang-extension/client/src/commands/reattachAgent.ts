@@ -748,13 +748,9 @@ const performReattachFlow = async (
         );
       }
 
-      const virtualKnowledgeProvider = await registerVirtualKnowledgeProvider(context, workspace);
-      const synchronizer = getOrAddSynchronizer(workspace);
-      await synchronizer.pull(virtualKnowledgeProvider, {
-        suppressErrorNotification: true,
-        suppressSuccessNotification: true,
-        account: selectedAccount,
-      });
+      for (const workspaceToRefresh of plan.workspaces.filter(candidate => candidate.syncInfo?.environmentId === pickedEnvironment.environment.environmentId)) {
+        await getOrAddSynchronizer(workspaceToRefresh).pull(await registerVirtualKnowledgeProvider(context, workspaceToRefresh), { suppressErrorNotification: true, suppressSuccessNotification: true, account: selectedAccount, environment: pickedEnvironment.environment });
+      }
       return {
         message: 'Retarget agent completed by refreshing the agent from its current environment.',
         workspacesNeedingConnections: [],

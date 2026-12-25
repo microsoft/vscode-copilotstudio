@@ -25,7 +25,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
         private const string AccountId = "testAccount";
         private const string AccountEmail = "testEmail";
         private const string DataverseUrl = "https://test.crm.dynamics.com";
-        private const string AgentManagementUrl = "https://test.agentmanagement.com";
+        private const string AgentManagementUrl = "https://test.gateway.prod.island.powerapps.com";
         private const string SolutionName = "TestSolution";
         private const string CopilotStudioToken = "CopilotStudioToken";
         private const string DataverseToken = "DataverseToken";

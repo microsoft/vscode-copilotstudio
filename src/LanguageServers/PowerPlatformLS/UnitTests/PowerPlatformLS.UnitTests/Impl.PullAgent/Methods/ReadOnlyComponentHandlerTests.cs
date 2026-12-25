@@ -48,7 +48,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
                     Connection = new ReadOnlyComponentsConnection
                     {
                         AccountInfo = new AccountInfo(),
-                        EnvironmentInfo = new EnvironmentInfo { DataverseUrl = "https://test.crm.dynamics.com", AgentManagementUrl = "https://test.agentmanagement.com", EnvironmentId = "test-environment", DisplayName = "Test environment" },
+                        EnvironmentInfo = new EnvironmentInfo { DataverseUrl = "https://test.crm.dynamics.com", AgentManagementUrl = "https://test.gateway.prod.island.powerapps.com", EnvironmentId = "test-environment", DisplayName = "Test environment" },
                         SolutionVersions = new SolutionInfo(),
                         DataverseAccessToken = "test-dataverse-token",
                         CopilotStudioAccessToken = "test-copilot-token",

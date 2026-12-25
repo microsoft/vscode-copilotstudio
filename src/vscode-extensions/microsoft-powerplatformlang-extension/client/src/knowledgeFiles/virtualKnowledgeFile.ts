@@ -7,6 +7,7 @@ import { lspClient, buildLspRequestPayload } from '../services/lspClient';
 import logger, { formatPii, PiiRedactionType } from '../services/logger';
 import { LspMethods, TelemetryEventsKeys } from '../constants';
 import { AuthError, isIdentityUnbound } from '../clients/account';
+import { UntrustedEndpointError } from '../utils/endpointTrust';
 import {
   DownloadKnowledgeFilesRequest,
   DownloadKnowledgeFilesResponse,
@@ -176,7 +177,7 @@ export class virtualKnowledgeFileSystemProvider implements vscode.FileSystemProv
       try {
         await this.refreshWorkspace(ws);
       } catch (error) {
-        if (!(error instanceof AuthError)) {
+        if (!(error instanceof AuthError || error instanceof UntrustedEndpointError)) {
           logger.logError(TelemetryEventsKeys.VirtualKnowledgeFileError, `Failed to refresh workspace '${ws.displayName}'`, { error });
         }
       }

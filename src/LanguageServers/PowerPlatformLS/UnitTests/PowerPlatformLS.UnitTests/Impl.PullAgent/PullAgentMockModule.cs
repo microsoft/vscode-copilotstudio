@@ -25,6 +25,7 @@
         public InMemoryFileWriter DiskMock { get; } = new();
         public TestHttpMethodHandler HttpClientMock { get; } = new();
         public TestContentAuthoringService ContentAuthoringMock { get; } = new();
+        public MockDataverseClient DataverseMock { get; } = new();
         public ITokenProvider? TokenProvider { get; private set; }
 
         public void ConfigureServices(IServiceCollection services)
@@ -53,7 +54,7 @@
             services.RemoveAll<IContentAuthoringService>();
             services.AddSingleton<IContentAuthoringService>(ContentAuthoringMock);
             services.RemoveAll<ISyncDataverseClient>();
-            services.AddSingleton<ISyncDataverseClient, MockDataverseClient>();
+            services.AddSingleton<ISyncDataverseClient>(DataverseMock);
         }
 
         private class TestTokenManager : ITokenManager, ITokenProvider

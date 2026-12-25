@@ -944,9 +944,7 @@ public class SyncDataverseClient : ISyncDataverseClient, IStandaloneWorkflowData
     {
         if (!Uri.TryCreate(requestUrl, UriKind.Absolute, out var requested)
             || !Uri.TryCreate(DataverseUrl, UriKind.Absolute, out var environment)
-            || !string.Equals(requested.Scheme, environment.Scheme, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(requested.Host, environment.Host, StringComparison.OrdinalIgnoreCase)
-            || requested.Port != environment.Port)
+            || !SyncEndpointTrust.IsSameOrigin(requested, environment))
         {
             throw new DataverseRequestException(
                 System.Net.HttpStatusCode.BadGateway,

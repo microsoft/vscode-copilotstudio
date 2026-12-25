@@ -352,7 +352,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
                     EnvironmentInfo = new EnvironmentInfo
                     {
                         DataverseUrl = "https://test.crm.dynamics.com",
-                        AgentManagementUrl = "https://test.agentmanagement.com",
+                        AgentManagementUrl = "https://test.gateway.prod.island.powerapps.com",
                         EnvironmentId = "test-environment",
                         DisplayName = "Test environment",
                     },
@@ -447,7 +447,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
                 Assert.Equal(SelectedTenantId, info.AccountInfo?.TenantId);
                 Assert.Equal(new Uri("https://test.crm.dynamics.com"), info.DataverseEndpoint);
                 Assert.Equal("test-environment", info.EnvironmentId);
-                Assert.Equal(new Uri("https://test.agentmanagement.com"), info.AgentManagementEndpoint);
+                Assert.Equal(new Uri("https://test.gateway.prod.island.powerapps.com"), info.AgentManagementEndpoint);
                 Assert.Same(_request.SolutionVersions, info.SolutionVersions);
             }
 

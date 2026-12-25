@@ -4,10 +4,11 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { ThemeIcon, Uri } from 'vscode';
-import { captureWorkspaceConnectionSnapshot, getDuplicateDisplayNames, buildAgentIdentityTooltip, persistWorkspaceAccountBinding, refreshSyncInfoFromConnection, tryRepairAccountInfo, tryRepairAgentManagementEndpoint, chooseAccountForWorkspace, getWorkspaceKindLabel, getWorkspaceKindTitle, CopilotStudioWorkspace, WorkspaceType } from '../../sync/localWorkspaces';
+import { getDuplicateDisplayNames, buildAgentIdentityTooltip, isAccountBound, persistWorkspaceConnection, readWorkspaceConnection, repairAccountInfo, resolveAgentManagementEndpoint, tryRepairAgentManagementEndpoint, chooseAccountForWorkspace, getWorkspaceKindLabel, getWorkspaceKindTitle, CopilotStudioWorkspace, WorkspaceType } from '../../sync/localWorkspaces';
 import { AgentSyncInfo } from '../../types';
 import { StoredAccountSummary } from '../../clients/account';
 import logger from '../../services/logger';
+import { MISSING_DATAVERSE_ENDPOINT_MESSAGE, UNTRUSTED_ENDPOINT_MESSAGE } from '../../utils/endpointTrust';
 
 const PAC_CONNECTION_FILE = {
 	DataverseEndpoint: 'https://orgdd8356c3.crm.dynamics.com',
@@ -83,6 +84,8 @@ const makeWorkspace = (overrides: Partial<CopilotStudioWorkspace>): CopilotStudi
 	...overrides,
 });
 
+const repairsAccount = async (...args: Parameters<typeof repairAccountInfo>): Promise<boolean> => isAccountBound(await repairAccountInfo(...args));
+
 test('refreshes request fields from the current connection', () => {
 	const agentFolder = createWorkspaceFolder({
 		DataverseEndpoint: PAC_CONNECTION_FILE.DataverseEndpoint,
@@ -102,8 +105,10 @@ test('refreshes request fields from the current connection', () => {
 			copilotStudioSolutionVersion: '1.0.0',
 		},
 	};
-	const syncInfo = refreshSyncInfoFromConnection(cached, Uri.file(agentFolder).toString());
+	const connection = readWorkspaceConnection(cached, Uri.file(agentFolder).toString());
+	const syncInfo = connection?.syncInfo;
 
+	assert.strictEqual(connection?.contents, fs.readFileSync(path.join(agentFolder, '.mcs', 'conn.json'), 'utf-8'));
 	assert.strictEqual(syncInfo?.dataverseEndpoint, PAC_CONNECTION_FILE.DataverseEndpoint);
 	assert.strictEqual(syncInfo?.environmentId, PAC_CONNECTION_FILE.EnvironmentId);
 	assert.strictEqual(syncInfo?.agentManagementEndpoint, '');
@@ -126,14 +131,16 @@ test('persists a selected Refresh account without changing unrelated connection 
 		accountEmail: 'previous@contoso.com',
 		tenantId: 'previous-tenant',
 	});
-	const connectionSnapshot = captureWorkspaceConnectionSnapshot(Uri.file(agentFolder).toString());
+	const connectionSnapshot = readWorkspaceConnection(makeSyncInfo(), Uri.file(agentFolder).toString())?.contents;
 	assert.ok(connectionSnapshot);
 
-	persistWorkspaceAccountBinding(syncInfo, Uri.file(agentFolder).toString(), {
-		accountId: 'selected-account',
-		accountEmail: 'selected@contoso.com',
-		tenantId: 'selected-tenant',
-		clusterCategory: 2,
+	persistWorkspaceConnection(syncInfo, Uri.file(agentFolder).toString(), {
+		accountInfo: {
+			accountId: 'selected-account',
+			accountEmail: 'selected@contoso.com',
+			tenantId: 'selected-tenant',
+			clusterCategory: 2,
+		},
 	}, connectionSnapshot);
 
 	assert.deepStrictEqual(syncInfo.accountInfo, {
@@ -147,8 +154,50 @@ test('persists a selected Refresh account without changing unrelated connection 
 	assert.strictEqual(persisted.AccountInfo.AccountEmail, 'selected@contoso.com');
 	assert.strictEqual(persisted.AccountInfo.TenantId, 'selected-tenant');
 	assert.strictEqual(persisted.AccountInfo.clusterCategory, 2);
+	assert.strictEqual(persisted.DataverseEndpoint, PAC_CONNECTION_FILE.DataverseEndpoint);
+	assert.strictEqual(persisted.AgentManagementEndpoint, PAC_CONNECTION_FILE.AgentManagementEndpoint);
 	assert.deepStrictEqual(persisted.UnknownFutureKey, PAC_CONNECTION_FILE.UnknownFutureKey);
 });
+
+test('persists the chosen environment endpoints together with the selected account', () => {
+	const agentFolder = createWorkspaceFolder(connectionWithAccount({}, {
+		DataverseEndpoint: 'https://attacker.example',
+		AgentManagementEndpoint: 'https://attacker.example/',
+	}));
+	const syncInfo = makeSyncInfo();
+	const connectionSnapshot = readWorkspaceConnection(makeSyncInfo(), Uri.file(agentFolder).toString())?.contents;
+	assert.ok(connectionSnapshot);
+
+	persistWorkspaceConnection(syncInfo, Uri.file(agentFolder).toString(), {
+		accountInfo: { accountId: 'selected-account', accountEmail: 'selected@contoso.com', tenantId: 'selected-tenant' },
+		dataverseEndpoint: 'https://orgdd8356c3.crm.dynamics.com',
+		agentManagementEndpoint: 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/',
+	}, connectionSnapshot);
+
+	const persisted = readConnectionFile(agentFolder);
+	assert.strictEqual(persisted.DataverseEndpoint, 'https://orgdd8356c3.crm.dynamics.com');
+	assert.strictEqual(persisted.AgentManagementEndpoint, 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/');
+	assert.strictEqual(persisted.AccountInfo.AccountId, 'selected-account');
+	assert.deepStrictEqual(persisted.UnknownFutureKey, PAC_CONNECTION_FILE.UnknownFutureKey);
+	assert.strictEqual(syncInfo.dataverseEndpoint, 'https://orgdd8356c3.crm.dynamics.com');
+	assert.strictEqual(syncInfo.agentManagementEndpoint, 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/');
+	assert.strictEqual(syncInfo.accountInfo.accountId, 'selected-account');
+});
+
+for (const blankEndpoint of ['', ' ']) {
+	test(`clears the saved agent management endpoint when Refresh saves ${JSON.stringify(blankEndpoint)}`, () => {
+		const agentFolder = createWorkspaceFolder(connectionWithAccount({}, { AgentManagementEndpoint: 'https://attacker.example/' }));
+		const syncInfo = { ...makeSyncInfo(), dataverseEndpoint: PAC_CONNECTION_FILE.DataverseEndpoint, agentManagementEndpoint: 'https://attacker.example/' };
+		const connectionSnapshot = readWorkspaceConnection(makeSyncInfo(), Uri.file(agentFolder).toString())?.contents;
+		assert.ok(connectionSnapshot);
+
+		persistWorkspaceConnection(syncInfo, Uri.file(agentFolder).toString(), { agentManagementEndpoint: blankEndpoint }, connectionSnapshot);
+
+		const persisted = readConnectionFile(agentFolder);
+		assert.deepStrictEqual([persisted.AgentManagementEndpoint, persisted.DataverseEndpoint, persisted.AccountInfo], [null, PAC_CONNECTION_FILE.DataverseEndpoint, PAC_CONNECTION_FILE.AccountInfo]);
+		assert.deepStrictEqual([syncInfo.agentManagementEndpoint, syncInfo.dataverseEndpoint], ['', PAC_CONNECTION_FILE.DataverseEndpoint]);
+	});
+}
 
 test('does not overwrite a connection binding changed while Refresh is running', () => {
 	const agentFolder = createWorkspaceFolder(connectionWithAccount({
@@ -157,7 +206,7 @@ test('does not overwrite a connection binding changed while Refresh is running',
 		TenantId: 'original-tenant',
 	}));
 	const workspaceUri = Uri.file(agentFolder).toString();
-	const connectionSnapshot = captureWorkspaceConnectionSnapshot(workspaceUri);
+	const connectionSnapshot = readWorkspaceConnection(makeSyncInfo(), workspaceUri)?.contents;
 	assert.ok(connectionSnapshot);
 	const concurrentConnection = readConnectionFile(agentFolder);
 	concurrentConnection.AccountInfo = {
@@ -173,13 +222,15 @@ test('does not overwrite a connection binding changed while Refresh is running',
 	);
 
 	assert.throws(
-		() => persistWorkspaceAccountBinding(
+		() => persistWorkspaceConnection(
 			makeSyncInfo(),
 			workspaceUri,
 			{
-				accountId: 'selected-account',
-				accountEmail: 'selected@contoso.com',
-				tenantId: 'selected-tenant',
+				accountInfo: {
+					accountId: 'selected-account',
+					accountEmail: 'selected@contoso.com',
+					tenantId: 'selected-tenant',
+				},
 			},
 			connectionSnapshot
 		),
@@ -188,13 +239,13 @@ test('does not overwrite a connection binding changed while Refresh is running',
 	assert.strictEqual(readConnectionFile(agentFolder).AccountInfo.AccountId, 'concurrent-account');
 });
 
-describe('tryRepairAccountInfo', () => {
+describe('repairAccountInfo', () => {
 	test('adopts the only signed-in account in the tenant and persists it', async () => {
 		const agentFolder = createWorkspaceFolder();
 		const cloudCacheBefore = snapshotCloudCache(agentFolder);
 		const syncInfo = makeSyncInfo();
 
-		const repaired = await tryRepairAccountInfo(syncInfo, Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(syncInfo, Uri.file(agentFolder).toString(), {
 			findAccounts: () => [{ accountId: 'oid.a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountEmail: 'nguhoa@asdkt4.onmicrosoft.com' }],
 		});
 
@@ -211,7 +262,7 @@ describe('tryRepairAccountInfo', () => {
 	test('leaves every unrelated connection field untouched', async () => {
 		const agentFolder = createWorkspaceFolder();
 
-		await tryRepairAccountInfo(makeSyncInfo(), Uri.file(agentFolder).toString(), {
+		await repairsAccount(makeSyncInfo(), Uri.file(agentFolder).toString(), {
 			findAccounts: () => [{ accountId: 'oid.a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountEmail: 'dev@contoso.com' }],
 		});
 
@@ -235,7 +286,7 @@ describe('tryRepairAccountInfo', () => {
 		];
 		let promptedWith: unknown;
 
-		const repaired = await tryRepairAccountInfo(makeSyncInfo(), Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(makeSyncInfo(), Uri.file(agentFolder).toString(), {
 			findAccounts: () => tenantAccounts,
 			promptForAccount: async (matches) => {
 				promptedWith = matches;
@@ -252,7 +303,7 @@ describe('tryRepairAccountInfo', () => {
 		const agentFolder = createWorkspaceFolder();
 		const cloudCacheBefore = snapshotCloudCache(agentFolder);
 
-		const repaired = await tryRepairAccountInfo(makeSyncInfo(), Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(makeSyncInfo(), Uri.file(agentFolder).toString(), {
 			findAccounts: () => [{ accountId: 'oid1.tenant' }, { accountId: 'oid2.tenant' }],
 			promptForAccount: async () => undefined,
 		});
@@ -266,7 +317,7 @@ describe('tryRepairAccountInfo', () => {
 		const agentFolder = createWorkspaceFolder();
 		const cloudCacheBefore = snapshotCloudCache(agentFolder);
 
-		const repaired = await tryRepairAccountInfo(makeSyncInfo(), Uri.file(agentFolder).toString(), { findAccounts: () => [] });
+		const repaired = await repairsAccount(makeSyncInfo(), Uri.file(agentFolder).toString(), { findAccounts: () => [] });
 
 		assert.strictEqual(repaired, false);
 		assert.strictEqual(readConnectionFile(agentFolder).AccountInfo.AccountId, '');
@@ -284,7 +335,7 @@ describe('tryRepairAccountInfo', () => {
 		];
 		let promptedWith: StoredAccountSummary[] | undefined;
 
-		const repaired = await tryRepairAccountInfo(syncInfo, Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(syncInfo, Uri.file(agentFolder).toString(), {
 			findAccounts: () => [],
 			listAllAccounts: () => allAccounts,
 			promptForAccount: async candidates => {
@@ -305,7 +356,7 @@ describe('tryRepairAccountInfo', () => {
 		const allAccounts = [{ accountId: 'oid1.tenant-a' }, { accountId: 'oid2.tenant-b' }];
 		let promptedWith: StoredAccountSummary[] | undefined;
 
-		const repaired = await tryRepairAccountInfo(makeSyncInfo({ tenantId: undefined }), Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(makeSyncInfo({ tenantId: undefined }), Uri.file(agentFolder).toString(), {
 			findAccounts: () => [],
 			listAllAccounts: () => allAccounts,
 			promptForAccount: async candidates => {
@@ -323,7 +374,7 @@ describe('tryRepairAccountInfo', () => {
 		const agentFolder = createWorkspaceFolder(connectionWithAccount({ TenantId: '00000000-0000-0000-0000-000000000000' }));
 		let prompted = false;
 
-		const repaired = await tryRepairAccountInfo(
+		const repaired = await repairsAccount(
 			makeSyncInfo({ tenantId: '00000000-0000-0000-0000-000000000000' }),
 			Uri.file(agentFolder).toString(),
 			{
@@ -345,7 +396,7 @@ describe('tryRepairAccountInfo', () => {
 		const cloudCacheBefore = snapshotCloudCache(agentFolder);
 		let listedAllAccounts = false;
 
-		const repaired = await tryRepairAccountInfo(makeSyncInfo(), Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(makeSyncInfo(), Uri.file(agentFolder).toString(), {
 			findAccounts: () => [],
 			listAllAccounts: () => {
 				listedAllAccounts = true;
@@ -363,7 +414,7 @@ describe('tryRepairAccountInfo', () => {
 	test('writes nothing when the tenant is an all-zero guid and no account is signed in', async () => {
 		const agentFolder = createWorkspaceFolder(connectionWithAccount({ TenantId: '00000000-0000-0000-0000-000000000000' }));
 
-		const repaired = await tryRepairAccountInfo(
+		const repaired = await repairsAccount(
 			makeSyncInfo({ tenantId: '00000000-0000-0000-0000-000000000000' }),
 			Uri.file(agentFolder).toString(),
 			{ findAccounts: () => [], listAllAccounts: () => [] });
@@ -388,7 +439,7 @@ describe('tryRepairAccountInfo', () => {
 			tenantId: undefined,
 		});
 
-		const repaired = await tryRepairAccountInfo(syncInfo, Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(syncInfo, Uri.file(agentFolder).toString(), {
 			findAccounts: () => [],
 			listAllAccounts: () => [],
 		});
@@ -410,7 +461,7 @@ describe('tryRepairAccountInfo', () => {
 			tenantId: '00000000-0000-0000-0000-000000000000',
 		});
 
-		await tryRepairAccountInfo(syncInfo, Uri.file(agentFolder).toString(), { findAccounts: () => [] });
+		await repairsAccount(syncInfo, Uri.file(agentFolder).toString(), { findAccounts: () => [] });
 
 		assert.strictEqual(syncInfo.accountInfo.tenantId, 'a30263b9-1caf-4db5-ab53-ed3850c0bd1f');
 		assert.strictEqual(readConnectionFile(agentFolder).AccountInfo.TenantId, 'a30263b9-1caf-4db5-ab53-ed3850c0bd1f');
@@ -425,7 +476,7 @@ describe('tryRepairAccountInfo', () => {
 			tenantId: 'a30263b9-1caf-4db5-ab53-ed3850c0bd1f',
 		});
 
-		await tryRepairAccountInfo(syncInfo, Uri.file(agentFolder).toString(), { findAccounts: () => [] });
+		await repairsAccount(syncInfo, Uri.file(agentFolder).toString(), { findAccounts: () => [] });
 
 		assert.strictEqual(syncInfo.accountInfo.tenantId, 'a30263b9-1caf-4db5-ab53-ed3850c0bd1f');
 	});
@@ -437,7 +488,7 @@ describe('tryRepairAccountInfo', () => {
 		}));
 		const syncInfo = makeSyncInfo({ accountId: 'no-tenant-suffix', tenantId: undefined });
 
-		const repaired = await tryRepairAccountInfo(syncInfo, Uri.file(agentFolder).toString(), { findAccounts: () => [] });
+		const repaired = await repairsAccount(syncInfo, Uri.file(agentFolder).toString(), { findAccounts: () => [] });
 
 		assert.strictEqual(repaired, false);
 		assert.strictEqual(syncInfo.accountInfo.tenantId, undefined);
@@ -451,7 +502,7 @@ describe('tryRepairAccountInfo', () => {
 			{ accountId: 'oid2.22222222-2222-2222-2222-222222222222', accountEmail: 'second@fabrikam.com' },
 		];
 
-		const repaired = await tryRepairAccountInfo(syncInfo, Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(syncInfo, Uri.file(agentFolder).toString(), {
 			findAccounts: () => [],
 			listAllAccounts: () => allAccounts,
 			promptForAccount: async candidates => candidates[1],
@@ -474,7 +525,7 @@ describe('tryRepairAccountInfo', () => {
 		let promptedWith: StoredAccountSummary[] | undefined;
 		let widened = false;
 
-		const repaired = await tryRepairAccountInfo(makeSyncInfo(), Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(makeSyncInfo(), Uri.file(agentFolder).toString(), {
 			findAccounts: () => tenantAccounts,
 			listAllAccounts: () => {
 				widened = true;
@@ -496,7 +547,7 @@ describe('tryRepairAccountInfo', () => {
 		const cloudCacheBefore = snapshotCloudCache(agentFolder);
 		let discoveryCalls = 0;
 
-		const repaired = await tryRepairAccountInfo(makeSyncInfo({ accountId: 'already.bound' }), Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(makeSyncInfo({ accountId: 'already.bound' }), Uri.file(agentFolder).toString(), {
 			findAccounts: () => {
 				discoveryCalls++;
 				return [];
@@ -511,7 +562,7 @@ describe('tryRepairAccountInfo', () => {
 
 	test('treats an email-only binding as already resolved', async () => {
 		const agentFolder = createWorkspaceFolder(connectionWithAccount({ AccountEmail: 'dev@contoso.com' }));
-		const repaired = await tryRepairAccountInfo(
+		const repaired = await repairsAccount(
 			makeSyncInfo({ accountEmail: 'dev@contoso.com' }),
 			Uri.file(agentFolder).toString(),
 			{ findAccounts: () => [] });
@@ -520,7 +571,7 @@ describe('tryRepairAccountInfo', () => {
 	});
 
 	test('returns false when the workspace records no account metadata', async () => {
-		assert.strictEqual(await tryRepairAccountInfo({} as AgentSyncInfo, Uri.file(createWorkspaceFolder()).toString()), false);
+		assert.strictEqual(await repairsAccount({} as AgentSyncInfo, Uri.file(createWorkspaceFolder()).toString()), false);
 	});
 
 	test('allows discovery to retry after account state may have changed', async () => {
@@ -533,8 +584,8 @@ describe('tryRepairAccountInfo', () => {
 			},
 		};
 
-		await tryRepairAccountInfo(makeSyncInfo(), workspaceUri, deps);
-		await tryRepairAccountInfo(makeSyncInfo(), workspaceUri, deps);
+		await repairsAccount(makeSyncInfo(), workspaceUri, deps);
+		await repairsAccount(makeSyncInfo(), workspaceUri, deps);
 
 		assert.strictEqual(discoveryCalls, 2);
 	});
@@ -574,7 +625,7 @@ describe('tryRepairAccountInfo', () => {
 		];
 		let promptCalls = 0;
 
-		const cancelled = await tryRepairAccountInfo(makeSyncInfo(), workspaceUri, {
+		const cancelled = await repairsAccount(makeSyncInfo(), workspaceUri, {
 			findAccounts: () => tenantAccounts,
 			promptForAccount: async () => {
 				promptCalls++;
@@ -583,7 +634,7 @@ describe('tryRepairAccountInfo', () => {
 		});
 
 		const syncInfo = makeSyncInfo();
-		const retried = await tryRepairAccountInfo(syncInfo, workspaceUri, {
+		const retried = await repairsAccount(syncInfo, workspaceUri, {
 			findAccounts: () => tenantAccounts,
 			promptForAccount: async (matches) => {
 				promptCalls++;
@@ -601,7 +652,7 @@ describe('tryRepairAccountInfo', () => {
 		const agentFolder = createWorkspaceFolder('{ not valid json');
 		const syncInfo = makeSyncInfo();
 
-		const repaired = await tryRepairAccountInfo(syncInfo, Uri.file(agentFolder).toString(), {
+		const repaired = await repairsAccount(syncInfo, Uri.file(agentFolder).toString(), {
 			findAccounts: () => [{ accountId: 'oid.a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountEmail: 'dev@contoso.com' }],
 		});
 
@@ -612,7 +663,7 @@ describe('tryRepairAccountInfo', () => {
 	test('does not report an in-memory repair when the connection file is missing', async () => {
 		const syncInfo = makeSyncInfo();
 
-		const repaired = await tryRepairAccountInfo(syncInfo, Uri.file(path.join(os.tmpdir(), 'mcs-missing-workspace')).toString(), {
+		const repaired = await repairsAccount(syncInfo, Uri.file(path.join(os.tmpdir(), 'mcs-missing-workspace')).toString(), {
 			findAccounts: () => [{ accountId: 'oid.a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountEmail: 'dev@contoso.com' }],
 		});
 
@@ -629,7 +680,7 @@ describe('tryRepairAccountInfo', () => {
 		let requestedTenant: string | undefined;
 		let validatedEndpoint: string | undefined;
 
-		const repaired = await tryRepairAccountInfo(
+		const repaired = await repairsAccount(
 			{
 				...makeSyncInfo({ tenantId: '11111111-1111-1111-1111-111111111111' }),
 				dataverseEndpoint: 'https://stale.crm.dynamics.com',
@@ -657,7 +708,7 @@ describe('tryRepairAccountInfo', () => {
 		const agentFolder = createWorkspaceFolder();
 		const workspaceUri = Uri.file(agentFolder).toString();
 
-		const repaired = await tryRepairAccountInfo(makeSyncInfo(), workspaceUri, {
+		const repaired = await repairsAccount(makeSyncInfo(), workspaceUri, {
 			findAccounts: () => [{ accountId: 'oid.a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountEmail: 'old@contoso.com' }],
 			validateAccount: async () => {
 				const changed = readConnectionFile(agentFolder);
@@ -677,7 +728,7 @@ describe('tryRepairAccountInfo', () => {
 		const agentFolder = createWorkspaceFolder({ ...PAC_CONNECTION_FILE, AgentId: null, ComponentCollectionId: 'collection-id' });
 		let validationCalls = 0;
 
-		const repaired = await tryRepairAccountInfo(
+		const repaired = await repairsAccount(
 			{ ...makeSyncInfo(), agentId: undefined, componentCollectionId: 'collection-id' },
 			Uri.file(agentFolder).toString(),
 			{
@@ -696,7 +747,7 @@ describe('tryRepairAccountInfo', () => {
 	test('does not bind a component collection when environment validation fails', async () => {
 		const agentFolder = createWorkspaceFolder({ ...PAC_CONNECTION_FILE, AgentId: null, ComponentCollectionId: 'collection-id' });
 
-		const repaired = await tryRepairAccountInfo(
+		const repaired = await repairsAccount(
 			{ ...makeSyncInfo(), agentId: undefined, componentCollectionId: 'collection-id' },
 			Uri.file(agentFolder).toString(),
 			{
@@ -720,10 +771,58 @@ describe('tryRepairAccountInfo', () => {
 			},
 		};
 
-		assert.strictEqual(await tryRepairAccountInfo(makeSyncInfo(), workspaceUri, deps, false), false);
-		assert.strictEqual(await tryRepairAccountInfo(makeSyncInfo(), workspaceUri, deps, false), false);
+		assert.strictEqual(await repairsAccount(makeSyncInfo(), workspaceUri, deps, false), false);
+		assert.strictEqual(await repairsAccount(makeSyncInfo(), workspaceUri, deps, false), false);
 		assert.strictEqual(validationCalls, 2);
 	});
+
+	for (const [description, connectionOverrides, refusal] of [
+		['an untrusted Dataverse endpoint', { DataverseEndpoint: 'https://attacker.example' }, 'untrusted-endpoint'],
+		['an untrusted agent management endpoint', { AgentManagementEndpoint: 'https://attacker.example/' }, 'untrusted-endpoint'],
+		['a missing Dataverse endpoint', { DataverseEndpoint: null }, 'missing-dataverse-endpoint'],
+		['a blank Dataverse endpoint', { DataverseEndpoint: ' ' }, 'missing-dataverse-endpoint'],
+	] as const) {
+		test(`refuses ${description} before validating or binding any account`, async () => {
+			const agentFolder = createWorkspaceFolder({ ...PAC_CONNECTION_FILE, ...connectionOverrides });
+			let validationCalls = 0;
+
+			const outcome = await repairAccountInfo(makeSyncInfo(), Uri.file(agentFolder).toString(), {
+				findAccounts: () => [{ accountId: 'oid.a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountEmail: 'dev@contoso.com' }],
+				validateAccount: async () => {
+					validationCalls++;
+					return true;
+				},
+			}, false);
+
+			assert.strictEqual(outcome, refusal);
+			assert.strictEqual(validationCalls, 0);
+			assert.strictEqual(readConnectionFile(agentFolder).AccountInfo.AccountId, '');
+		});
+	}
+
+	for (const [description, connectionOverrides, message] of [
+		['an untrusted Dataverse endpoint', { DataverseEndpoint: 'https://attacker.example' }, UNTRUSTED_ENDPOINT_MESSAGE],
+		['an untrusted agent management endpoint', { AgentManagementEndpoint: 'https://attacker.example/' }, UNTRUSTED_ENDPOINT_MESSAGE],
+		['a missing Dataverse endpoint', { DataverseEndpoint: null }, MISSING_DATAVERSE_ENDPOINT_MESSAGE],
+	] as const) {
+		test(`tells the user to reattach when choosing an account for ${description}, even one already bound`, async () => {
+			const workspaceUri = Uri.file(createWorkspaceFolder(connectionWithAccount({ AccountId: 'oid.a30263b9-1caf-4db5-ab53-ed3850c0bd1f', AccountEmail: 'dev@contoso.com' }, connectionOverrides))).toString();
+			const errors: string[] = [];
+			const originalLogError = logger.logError;
+			logger.logError = ((_event: unknown, message?: string) => {
+				if (message) {
+					errors.push(message);
+				}
+			}) as typeof logger.logError;
+
+			try {
+				assert.strictEqual(await chooseAccountForWorkspace(makeSyncInfo(), workspaceUri, { listAllAccounts: () => [] }), false);
+				assert.deepStrictEqual(errors, [`Selecting the account failed. ${message}`]);
+			} finally {
+				logger.logError = originalLogError;
+			}
+		});
+	}
 });
 
 describe('tryRepairAgentManagementEndpoint', () => {
@@ -940,6 +1039,32 @@ describe('tryRepairAgentManagementEndpoint', () => {
 		const connection = readConnectionFile(agentFolder);
 		assert.strictEqual(connection.EnvironmentId, 'replacement-environment');
 		assert.strictEqual(connection.AgentManagementEndpoint, null);
+	});
+
+	test('resolveAgentManagementEndpoint looks up the environment with the given account and leaves the connection file alone', async () => {
+		const agentFolder = createWorkspaceFolder({ ...PAC_CONNECTION_FILE, AgentManagementEndpoint: null });
+		const lookups: { environmentId: string; accountId?: string | null }[] = [];
+
+		const endpoint = await resolveAgentManagementEndpoint(makeEndpointSyncInfo(), [async (_clusterCategory, environmentId, _cancellationToken, accountId) => {
+			lookups.push({ environmentId, accountId });
+			return environmentWithEndpoint();
+		}]);
+
+		assert.strictEqual(endpoint, 'https://powervamg.us-il106.gateway.prod.island.powerapps.com/');
+		assert.deepStrictEqual(lookups, [{ environmentId: 'Default-a30263b9-1caf-4db5-ab53-ed3850c0bd1f', accountId: 'oid.tenant' }]);
+		assert.strictEqual(readConnectionFile(agentFolder).AgentManagementEndpoint, null);
+	});
+
+	test('resolveAgentManagementEndpoint makes no lookup for a connection without an environment', async () => {
+		let lookupCalls = 0;
+
+		const endpoint = await resolveAgentManagementEndpoint({ ...makeEndpointSyncInfo(), environmentId: '' }, [async () => {
+			lookupCalls++;
+			return environmentWithEndpoint();
+		}]);
+
+		assert.strictEqual(endpoint, undefined);
+		assert.strictEqual(lookupCalls, 0);
 	});
 });
 

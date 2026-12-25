@@ -29,7 +29,7 @@
         private const string TestEnvironment = "testEnvironment";
         private const string TestAccount = "testAccount";
         private const string AccountEmail = "testAccount@contoso.com";
-        private const string AgentManagementHost = "https://test.agentmanagement.com";
+        private const string AgentManagementHost = "https://test.gateway.prod.island.powerapps.com";
         private const string DataverseEndpoint = "https://test.crm.dynamics.com";
         private const int MinorVersion = 1001234;
         private const string CopilotStudioAccessToken = "testCopilotStudioAccessToken";
@@ -79,6 +79,29 @@
             // assert on access tokens: mock on http client cause mocked request to miss those
             Assert.Equal(DataverseAccessToken, pullMockModule.TokenProvider?.GetDataverseToken());
             Assert.Equal(CopilotStudioAccessToken, pullMockModule.TokenProvider?.GetCopilotStudioToken());
+        }
+
+        [Theory]
+        [InlineData("https://attacker.example", AgentManagementHost, "The Dataverse endpoint is not a trusted Microsoft Dataverse host")]
+        [InlineData(DataverseEndpoint, "https://attacker.example", "The Copilot Studio agent management endpoint is not a trusted Copilot Studio host")]
+        public async Task UntrustedEndpoint_OnCloneAgent_SendsNoRequestAsync(string dataverseUrl, string agentManagementUrl, string expectedMessage)
+        {
+            var pullMockModule = new PullAgentMockModule();
+            await using var context = new TestHost([new McsLspModule(), new PullAgentLspModule(new BuildVersionInfo { VsixVersion = "MCSVSCode-1.0.0", Hash = "pullAgentLsp" }), pullMockModule]);
+            await context.InitializeLanguageServerAsync();
+            var cloneParams = CreateRequest(Guid.NewGuid(), Guid.NewGuid());
+            cloneParams.EnvironmentInfo.DataverseUrl = dataverseUrl;
+            cloneParams.EnvironmentInfo.AgentManagementUrl = agentManagementUrl;
+
+            context.TestStream.WriteMessage(JsonRpc.CreateRequestMessage(CloneAgentRequest.MessageName, cloneParams));
+            var cloneResponse = JsonRpc.GetValidResult<CloneAgentResponse>(await context.GetResponseAsync() as JsonRpcResponse);
+
+            Assert.Equal(400, cloneResponse.Code);
+            Assert.StartsWith(expectedMessage, cloneResponse.Message, StringComparison.Ordinal);
+            Assert.Empty(pullMockModule.HttpClientMock.Requests);
+            Assert.Empty(pullMockModule.ContentAuthoringMock.GetComponentsRequests);
+            Assert.False(pullMockModule.DataverseMock.GetAgentInfoCalled);
+            Assert.Empty(pullMockModule.DiskMock.Filenames);
         }
 
         [Fact]

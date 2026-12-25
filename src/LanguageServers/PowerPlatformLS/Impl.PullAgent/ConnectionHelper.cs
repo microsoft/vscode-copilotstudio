@@ -32,6 +32,7 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent
             IMcsWorkspace? workspace = null,
             AgentInfo? agentInfo = null)
         {
+            SyncEndpointTrust.RequireTrustedConnectionEndpoints(request.EnvironmentInfo.DataverseUrl, request.EnvironmentInfo.AgentManagementUrl);
             islandControlPlaneService.SetConnectionContext(request.EnvironmentInfo.AgentManagementUrl, request.AccountInfo.ClusterCategory);
             dataverseTokenManager.SetTokens(request.DataverseAccessToken, request.CopilotStudioAccessToken);
             dataverseHttpClientAccessor.SetDataverseUrl(new Uri(request.EnvironmentInfo.DataverseUrl));
@@ -64,17 +65,6 @@ namespace Microsoft.PowerPlatformLS.Impl.PullAgent
 
             LspRequestContext.SetAgentContext(agentName, agentId, envName, envId);
         }
-
-        public static AgentSyncInfo BuildDefaultSyncInfo(DataverseRequest request) => new()
-        {
-            AgentId = Guid.Empty,
-            DataverseEndpoint = new Uri(request.EnvironmentInfo.DataverseUrl),
-            EnvironmentId = request.EnvironmentInfo.EnvironmentId,
-            EnvironmentDisplayName = request.EnvironmentInfo.DisplayName,
-            AccountInfo = request.AccountInfo,
-            SolutionVersions = request.SolutionVersions,
-            AgentManagementEndpoint = new Uri(request.EnvironmentInfo.AgentManagementUrl)
-        };
 
         public static PowerAppsContext BuildCatalogContext(DataverseRequest request, string? connectionsAccessToken) => new()
         {

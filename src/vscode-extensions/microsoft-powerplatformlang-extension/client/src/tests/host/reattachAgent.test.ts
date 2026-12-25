@@ -162,7 +162,7 @@ type FlowHarnessOptions = {
 		request: Record<string, unknown>
 	) => Promise<unknown>;
 	pushNewWorkspace?: (...args: Parameters<typeof workspaceScmModule.pushNewWorkspace>) => Promise<void>;
-	pull?: (options: PullOptions) => Promise<void>;
+	pull?: (options: PullOptions, workspace: CopilotStudioWorkspace) => Promise<void>;
 	autoBindAgentConnections?: () => Promise<{
 		needsNewCount: number;
 		boundCount: number;
@@ -321,9 +321,9 @@ const installFlowHarness = (options: FlowHarnessOptions = {}) => {
 	addStub(
 		workspaceSynchronizerModule,
 		'getOrAddSynchronizer',
-		() => ({
+		(synchronizedWorkspace: CopilotStudioWorkspace) => ({
 			pull: async (_virtualProvider: unknown, pullOptions: PullOptions) =>
-				await (options.pull?.(pullOptions) ?? Promise.resolve()),
+				await (options.pull?.(pullOptions, synchronizedWorkspace) ?? Promise.resolve()),
 		})
 	);
 	addStub(
@@ -387,6 +387,7 @@ const installFlowHarness = (options: FlowHarnessOptions = {}) => {
 
 	return {
 		workspace,
+		environment,
 		quickPick,
 		logs,
 		requests,
@@ -1111,6 +1112,7 @@ describe('executeReattachAgentCommand', () => {
 					...selectedAccount,
 					tenantId: '',
 				},
+				environment: harness.environment,
 			});
 			assert.strictEqual(harness.requests.length, 1);
 			assert.strictEqual(harness.requests[0].request.checkRemoteAgentOnly, true);
@@ -1131,6 +1133,52 @@ describe('executeReattachAgentCommand', () => {
 			);
 		} finally {
 			harness.restore();
+		}
+	});
+
+	test('refreshes the referenced component collections attached to the same environment after the agent', async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcs-refresh-references-'));
+		const agentFolder = vscode.Uri.file(path.join(root, 'Agent'));
+		fs.mkdirSync(agentFolder.fsPath);
+		fs.writeFileSync(path.join(agentFolder.fsPath, 'references.mcs.yml'), 'componentCollections:\n  - directory: ../SameEnvironmentCollection\n  - directory: ../OtherEnvironmentCollection\n');
+		const createCollection = (name: string, environmentId: string): CopilotStudioWorkspace => ({
+			workspaceUri: vscode.Uri.file(path.join(root, name)).toString(),
+			displayName: name,
+			description: '',
+			icon: undefined as unknown as vscode.ThemeIcon,
+			type: WorkspaceType.ComponentCollection,
+			syncInfo: { componentCollectionId: `${name}-id`, environmentId } as CopilotStudioWorkspace['syncInfo'],
+		});
+		const sameEnvironmentCollection = createCollection('SameEnvironmentCollection', 'same-environment');
+		const pulls: Array<{ workspaceUri: string; environment?: EnvironmentInfo }> = [];
+		const harness = installFlowHarness({
+			attached: true,
+			workspaceFolder: agentFolder,
+			currentEnvironmentId: 'same-environment',
+			targetEnvironmentId: 'same-environment',
+			collections: [sameEnvironmentCollection, createCollection('OtherEnvironmentCollection', 'other-environment')],
+			sendRequest: async () => ({
+				code: 200,
+				message: '',
+				remoteAgentExists: true,
+			}),
+			pull: async (pullOptions, workspace) => {
+				pulls.push({ workspaceUri: workspace.workspaceUri, environment: pullOptions.environment });
+			},
+		});
+
+		try {
+			await executeReattachAgentCommand(harness.context, { workspace: harness.workspace });
+
+			assert.deepStrictEqual(pulls, [
+				{ workspaceUri: harness.workspace.workspaceUri, environment: harness.environment },
+				{ workspaceUri: sameEnvironmentCollection.workspaceUri, environment: harness.environment },
+			]);
+			assert.strictEqual(harness.requests.length, 1);
+			assert.strictEqual(harness.logs.filter(log => log.level === 'error').length, 0);
+		} finally {
+			harness.restore();
+			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
 
@@ -1364,6 +1412,7 @@ describe('executeReattachAgentCommand', () => {
 					accountEmail: 'developer@example.com',
 					tenantId: '',
 				},
+				environment: harness.environment,
 			});
 			assert.strictEqual(harness.requests.length, 1);
 			assert.strictEqual(harness.requests[0].request.checkRemoteAgentOnly, true);

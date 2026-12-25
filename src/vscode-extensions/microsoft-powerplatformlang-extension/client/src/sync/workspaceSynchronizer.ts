@@ -1,13 +1,13 @@
 import * as vscode from 'vscode';
 import { resetAccount, hasUsableTenantId, isIdentityUnbound, resolveAccountIdentity } from '../clients/account';
-import { AccountInfo, SyncRequest, SyncResponse, WorkflowResponse, AIPromptResponse } from '../types';
-import { captureWorkspaceConnectionSnapshot, CopilotStudioWorkspace, getAccountRepairFailureMessage, persistWorkspaceAccountBinding, refreshSyncInfoFromConnection, repairAccountInfo, tryRepairAgentManagementEndpoint, WorkspaceType } from './localWorkspaces';
+import { AccountInfo, EnvironmentInfo, SyncRequest, SyncResponse, WorkflowResponse, AIPromptResponse } from '../types';
+import { CopilotStudioWorkspace, getAccountRepairFailureMessage, isAccountBound, persistWorkspaceConnection, readWorkspaceConnection, repairAccountInfo, resolveAgentManagementEndpoint, tryRepairAgentManagementEndpoint, WorkspaceType } from './localWorkspaces';
 import { uploadKnowledgeFiles } from '../knowledgeFiles/uploadKnowledgeFiles';
 import { virtualKnowledgeFileSystemProvider } from '../knowledgeFiles/virtualKnowledgeFile';
 import { knowledgeTreeDataProvider } from '../knowledgeFiles/knowledgeFileTree';
 import { getConnectorOrPromptAssetSchemaName, isConnectorOrPromptSchemaName, LspMethods, TelemetryEventsKeys } from '../constants';
 import { lspClient, buildLspRequestPayload, LspRequestError, LSP_UNPUSHED_LOCAL_CHANGES, LSP_LOCAL_CHANGES_DELETED_REMOTELY, LSP_UNKEEPABLE_LOCAL_CHANGES_DELETED_REMOTELY } from '../services/lspClient';
-import { replaceLocalChanges } from './workspaceScm';
+import { replaceLocalChanges, replaceRemoteChanges } from './workspaceScm';
 import logger, { formatPii, PiiRedactionType, stripPiiTags } from '../services/logger';
 
 let treeDataProvider: knowledgeTreeDataProvider | undefined;
@@ -81,10 +81,11 @@ export interface PullOptions {
     suppressErrorNotification?: boolean;
     suppressSuccessNotification?: boolean;
     account?: Partial<AccountInfo>;
+    environment?: EnvironmentInfo;
     offerRemoteOverwrite?: boolean;
 }
 
-export type RemoteChangeOptions = Pick<PushOptions, 'requireNoUnpulledChanges' | 'approvedEnvironmentVariableOverwrites'> & Pick<PullOptions, 'offerRemoteOverwrite'> & { keepLocalChanges?: boolean; approvedKnowledgeFileDeletions?: string[] };
+export type RemoteChangeOptions = Pick<PushOptions, 'requireNoUnpulledChanges' | 'approvedEnvironmentVariableOverwrites'> & Pick<PullOptions, 'offerRemoteOverwrite' | 'environment'> & { keepLocalChanges?: boolean; approvedKnowledgeFileDeletions?: string[]; connectionSnapshot?: string };
 
 export type ConflictResolution = 'getRemoteChanges' | 'replaceLocalChanges' | 'overwriteRemoteChanges' | 'keepLocalChanges' | 'deleteLocalFiles';
 
@@ -98,7 +99,6 @@ export class RemoteOverwriteRequestedError extends Error {
 export interface WorkspaceSynchronizer {
     workspace: CopilotStudioWorkspace;
     syncState: SyncState;
-    lastOperationSucceeded: boolean;
     push: (options?: PushOptions) => Promise<SyncResponse | undefined>;
     pull: (virtualProvider: virtualKnowledgeFileSystemProvider, options?: PullOptions) => Promise<SyncResponse | undefined >;
     fetch: () => Promise<void>;
@@ -146,7 +146,6 @@ export function removeSynchronizer(workspaceUri: string): void {
 function getSynchronizer(ws: CopilotStudioWorkspace): WorkspaceSynchronizer {
   let currentWorkspace = ws;
   let currentState = SyncState.Idle;
-  let operationSucceeded = true;
   const listeners: SyncStateListener[] = [];
 
   async function updateSyncState(newState: SyncState) {
@@ -169,12 +168,9 @@ function getSynchronizer(ws: CopilotStudioWorkspace): WorkspaceSynchronizer {
       throw new Error('Another sync operation is in progress');
     }
 
-    operationSucceeded = false;
     try {
       await updateSyncState(newState);
-      const result = await operation();
-      operationSucceeded = true;
-      return result;
+      return await operation();
     } finally {
       await updateSyncState(SyncState.Idle);
     }
@@ -184,7 +180,6 @@ function getSynchronizer(ws: CopilotStudioWorkspace): WorkspaceSynchronizer {
     get workspace() { return currentWorkspace; },
     set workspace(next: CopilotStudioWorkspace) { currentWorkspace = next; },
     get syncState() { return currentState; },
-    get lastOperationSucceeded() { return operationSucceeded; },
     push: async (options: PushOptions = {}): Promise<SyncResponse> => {
       const {
         suppressErrorNotification = false,
@@ -217,7 +212,7 @@ function getSynchronizer(ws: CopilotStudioWorkspace): WorkspaceSynchronizer {
           true,
           options.account,
           false,
-          { offerRemoteOverwrite: options.offerRemoteOverwrite }
+          { offerRemoteOverwrite: options.offerRemoteOverwrite, environment: options.environment }
         );
         replaceLocalChanges(workspace.workspaceUri, response.localChanges);
 
@@ -235,7 +230,9 @@ function getSynchronizer(ws: CopilotStudioWorkspace): WorkspaceSynchronizer {
     fetch: async () => {
       await executeSyncOperation(
         async () => {
-          await sync(currentWorkspace, "previewing changes", LspMethods.GET_REMOTE_CHANGES, true);
+          const workspace = currentWorkspace;
+          const response = await sync(workspace, "previewing changes", LspMethods.GET_REMOTE_CHANGES, true);
+          await replaceRemoteChanges(workspace.workspaceUri, response.localChanges);
         },
         SyncState.Fetching
       );
@@ -271,44 +268,51 @@ export async function sync(workspace: CopilotStudioWorkspace, displayText: strin
     if (repairOutcome === 'stale') {
       repairOutcome = await repairAccountInfo(workspace.syncInfo, workspaceUri);
     }
-    if (repairOutcome !== 'repaired' && repairOutcome !== 'already-bound') {
+    if (!isAccountBound(repairOutcome)) {
       throw new Error(getAccountRepairFailureMessage(displayText, repairOutcome));
     }
   }
 
-  const syncInfo = refreshSyncInfoFromConnection(workspace.syncInfo, workspaceUri);
-  if (!syncInfo) {
+  const connection = readWorkspaceConnection(workspace.syncInfo, workspaceUri);
+  if (!connection) {
     throw new Error(`${displayText} failed. Connection file .mcs::conn.json is missing or invalid, please clone again.`);
   }
 
-  const requestSyncInfo = accountOverride
+  const { syncInfo } = connection;
+  const { environment, connectionSnapshot = connection.contents } = remoteChanges;
+  const persistsConnection = accountOverride !== undefined || environment !== undefined;
+  if ((environment && environment.environmentId !== syncInfo.environmentId) || (persistsConnection && connection.contents !== connectionSnapshot)) {
+    throw new Error(`${displayText} failed because the connection changed. Try again.`);
+  }
+
+  const requestSyncInfo = persistsConnection
     ? {
       ...syncInfo,
-      accountInfo: {
-        ...syncInfo.accountInfo,
-        ...accountOverride,
-        ...(hasAccountOverride
-          ? {
-            accountId: overrideIdentity.accountId,
-            accountEmail: overrideIdentity.accountEmail,
-            tenantId: overrideIdentity.tenantId ?? '',
-          }
-          : {}),
-      },
+      ...(environment ? { dataverseEndpoint: environment.dataverseUrl, agentManagementEndpoint: environment.agentManagementUrl } : {}),
+      accountInfo: accountOverride
+        ? {
+          ...syncInfo.accountInfo,
+          ...accountOverride,
+          ...(hasAccountOverride
+            ? {
+              accountId: overrideIdentity.accountId,
+              accountEmail: overrideIdentity.accountEmail,
+              tenantId: overrideIdentity.tenantId ?? '',
+            }
+            : {}),
+        }
+        : syncInfo.accountInfo,
     }
     : syncInfo;
 
   // On-demand repair: resolve missing agentManagementEndpoint from BAP single-environment lookup.
   // PAC-cloned workspaces may have null endpoint when user lacks PP admin role.
   if (!requestSyncInfo.agentManagementEndpoint) {
-    await tryRepairAgentManagementEndpoint(requestSyncInfo, workspaceUri);
-  }
-
-  const connectionSnapshot = accountOverride
-    ? captureWorkspaceConnectionSnapshot(workspaceUri)
-    : undefined;
-  if (accountOverride && connectionSnapshot === undefined) {
-    throw new Error(`${displayText} failed because the connection changed. Try again.`);
+    if (persistsConnection) {
+      requestSyncInfo.agentManagementEndpoint = await resolveAgentManagementEndpoint(requestSyncInfo) ?? '';
+    } else {
+      await tryRepairAgentManagementEndpoint(requestSyncInfo, workspaceUri);
+    }
   }
 
   const { accountInfo, agentManagementEndpoint, dataverseEndpoint, environmentId } = requestSyncInfo;
@@ -344,8 +348,8 @@ export async function sync(workspace: CopilotStudioWorkspace, displayText: strin
       : await vscode.window.withProgress({ location: vscode.ProgressLocation.SourceControl }, async () => {
         return await lspClient.sendRequest<SyncResponse>(methodName, request);
       });
-    if (accountOverride && connectionSnapshot !== undefined) {
-      persistWorkspaceAccountBinding(syncInfo, workspaceUri, request.accountInfo, connectionSnapshot);
+    if (persistsConnection) {
+      persistWorkspaceConnection(syncInfo, workspaceUri, { accountInfo: accountOverride ? request.accountInfo : undefined, dataverseEndpoint, agentManagementEndpoint }, connectionSnapshot);
     }
     const durationMs = Date.now() - startTime;
     const workflowErrorsFound = logWorkflowIssues(result.workflowResponse, suppressDisabledWorkflowWarnings);
@@ -361,7 +365,7 @@ export async function sync(workspace: CopilotStudioWorkspace, displayText: strin
     if (!overwriteLocalChanges && !remoteChanges.keepLocalChanges && (holdsUnpushedLocalChanges(error) || holdsLocalChangesDeletedRemotely(error))) {
       const resolution = holdsUnpushedLocalChanges(error) ? await askLocalChangeResolution(errorMessage, remoteChanges.offerRemoteOverwrite ?? false) : await askDeletedLocalChangeResolution(errorMessage, !holdsUnkeepableLocalChangesDeletedRemotely(error));
       if (resolution === 'replaceLocalChanges' || resolution === 'keepLocalChanges' || resolution === 'deleteLocalFiles') {
-        return await sync(workspace, displayText, methodName, silent, suppressErrorNotification, suppressSuccessNotification, suppressDisabledWorkflowWarnings, draftConnectionReferenceWorkflows, retryOnUserNotMember, accountOverride, resolution === 'replaceLocalChanges', { ...remoteChanges, keepLocalChanges: resolution === 'keepLocalChanges', approvedKnowledgeFileDeletions: resolution === 'deleteLocalFiles' ? getKnowledgeFileDeletions(error) : undefined });
+        return await sync(workspace, displayText, methodName, silent, suppressErrorNotification, suppressSuccessNotification, suppressDisabledWorkflowWarnings, draftConnectionReferenceWorkflows, retryOnUserNotMember, accountOverride, resolution === 'replaceLocalChanges', { ...remoteChanges, connectionSnapshot, keepLocalChanges: resolution === 'keepLocalChanges', approvedKnowledgeFileDeletions: resolution === 'deleteLocalFiles' ? getKnowledgeFileDeletions(error) : undefined });
       }
 
       if (resolution === 'overwriteRemoteChanges') {
@@ -383,7 +387,7 @@ export async function sync(workspace: CopilotStudioWorkspace, displayText: strin
       );
       try {
         resetAccount();
-        return await sync(workspace, displayText, methodName, silent, suppressErrorNotification, suppressSuccessNotification, suppressDisabledWorkflowWarnings, draftConnectionReferenceWorkflows, false, accountOverride, false, remoteChanges);
+        return await sync(workspace, displayText, methodName, silent, suppressErrorNotification, suppressSuccessNotification, suppressDisabledWorkflowWarnings, draftConnectionReferenceWorkflows, false, accountOverride, false, { ...remoteChanges, connectionSnapshot });
       } catch (error) {
         reportSyncError('Re-authentication failed', error, suppressErrorNotification);
         throw error;

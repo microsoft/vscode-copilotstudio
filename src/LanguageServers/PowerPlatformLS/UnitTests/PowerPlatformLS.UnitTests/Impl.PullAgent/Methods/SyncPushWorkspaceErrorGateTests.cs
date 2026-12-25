@@ -188,7 +188,7 @@ namespace Microsoft.PowerPlatformLS.UnitTests.Impl.PullAgent.Methods
                     DisplayName = "Test",
                     EnvironmentId = "test",
                     DataverseUrl = "https://test.crm.dynamics.com",
-                    AgentManagementUrl = "https://test.agentmanagement.com",
+                    AgentManagementUrl = "https://test.gateway.prod.island.powerapps.com",
                 },
                 SolutionVersions = new SolutionInfo(),
                 AccountInfo = new AccountInfo(),

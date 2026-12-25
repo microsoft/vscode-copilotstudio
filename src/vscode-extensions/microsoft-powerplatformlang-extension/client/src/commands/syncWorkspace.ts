@@ -3,7 +3,7 @@ import { CopilotStudioWorkspace, getAllWorkspaces, hasConnectionFileInWorkspace,
 import { selectWorkspace } from "../sync/workspacePicker";
 import { askRemoteChangeResolution, getOrAddSynchronizer, RemoteOverwriteRequestedError, reportSyncError, withSyncCommandBusy, WorkspaceSynchronizer } from "../sync/workspaceSynchronizer";
 import { registerVirtualKnowledgeProvider } from "../knowledgeFiles/virtualKnowledgeFile";
-import { getWorkspaceChanges, refreshAgentChangesAfterFetch } from "../sync/workspaceScm";
+import { getWorkspaceChanges } from "../sync/workspaceScm";
 import { refreshAgentChangesTree } from "../sync/agentChangesTreeProvider";
 import { handleSyncAuthError } from "../sync/authFailureNotification";
 import { clearSuppressedAuthState } from "../clients/account";
@@ -189,10 +189,7 @@ const registerSyncCommand = (
             title: 'Checking for remote changes...',
             cancellable: false
           }, async () => {
-            const synchronizer = getOrAddSynchronizer(selectedWorkspace);
-            await synchronizer.fetch();
-            // Trigger refresh to update the change stores
-            await refreshAgentChangesAfterFetch(selectedWorkspace.workspaceUri);
+            await getOrAddSynchronizer(selectedWorkspace).fetch();
           });
 
           // Now check if there are remote changes

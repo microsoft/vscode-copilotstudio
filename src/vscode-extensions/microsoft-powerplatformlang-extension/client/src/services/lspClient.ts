@@ -8,6 +8,7 @@ import { AccountInfo, AgentSyncInfo, EnvironmentInfo, RemoteApiRequest, RemoteAp
 import { getAccessTokenByAccountId, getCopilotStudioAccessTokenByAccountId, isIdentityUnbound, resolveAccountIdentity, resolveTenantId } from '../clients/account';
 import { getSolutionVersionsAsync } from '../clients/dataverseClient';
 import { getClusterCategory } from '../utils/genericUtils';
+import { assertTrustedEndpoints } from '../utils/endpointTrust';
 import { onWorkspaceChange } from '../sync/workspaceScm';
 import { isTelemetryEnabled } from './telemetry';
 import logger, { sanitizeErrorDetails } from './logger';
@@ -440,6 +441,7 @@ export const buildLspRequestPayload = async (syncInfo?: AgentSyncInfo, environme
 
   if (syncInfo) {
     const { accountInfo, agentManagementEndpoint, dataverseEndpoint, environmentId, solutionVersions } = syncInfo;
+    assertTrustedEndpoints(dataverseEndpoint, agentManagementEndpoint);
     const resolvedIdentity = resolveAccountIdentity(accountInfo);
     if (isIdentityUnbound(resolvedIdentity.accountId, resolvedIdentity.accountEmail)) {
       throw new Error('Could not determine which account this agent belongs to. Select the account that owns it and try again.');
@@ -461,6 +463,7 @@ export const buildLspRequestPayload = async (syncInfo?: AgentSyncInfo, environme
       solutionVersions,
     };
   } else if (environmentInfo) {
+    assertTrustedEndpoints(environmentInfo.dataverseUrl, environmentInfo.agentManagementUrl);
     const clusterCategory = getClusterCategory(account);
     const parsedDataverseUrl = vscode.Uri.parse(environmentInfo.dataverseUrl);
     const copilotStudioAccessToken = await getCopilotStudioAccessTokenByAccountId(clusterCategory, account?.accountId, account?.accountEmail, interactive);

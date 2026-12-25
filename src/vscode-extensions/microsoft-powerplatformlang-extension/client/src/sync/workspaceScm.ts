@@ -18,6 +18,7 @@ interface WorkspaceScm {
   onLocalChange: () => Promise<void>;
   onRemoteChange: () => Promise<void>;
   setLocalChanges: (changes: Change[]) => void;
+  setRemoteChanges: (changes: Change[]) => void;
   getLocalChanges: () => Resource[];
   getRemoteChanges: () => Resource[];
   dispose: () => void;
@@ -122,14 +123,16 @@ export function getWorkspaceChanges(workspaceUri: string): { localChanges: Resou
   };
 }
 
-/**
- * Refresh the remote changes after a fetch operation.
- * Called by Apply command to ensure we have up-to-date remote state.
- */
-export async function refreshAgentChangesAfterFetch(workspaceUri: string): Promise<void> {
+const waitForChangeTrackingSetup = async (workspaceUri: string): Promise<void> => {
+  await workspaceSetupPromises.get(workspaceUri)?.catch(() => undefined);
+};
+
+/** Replaces the cached remote changes with the changes Preview already fetched, once any pending change tracking setup has finished. */
+export async function replaceRemoteChanges(workspaceUri: string, changes: Change[]): Promise<void> {
+  await waitForChangeTrackingSetup(workspaceUri);
   const scmInstance = workspaceMap.get(workspaceUri);
   if (scmInstance) {
-    await scmInstance.onRemoteChange();
+    scmInstance.setRemoteChanges(changes);
     refreshAgentChangesTree();
   }
 }
@@ -269,11 +272,7 @@ export function pullsBeforePush(type: WorkspaceType): boolean {
 
 export async function pushNewWorkspace(context: ExtensionContext, ws: CopilotStudioWorkspace, draftConnectionReferenceWorkflows = false, approvedEnvironmentVariableOverwrites?: string[]) {
   removeSynchronizer(ws.workspaceUri);
-
-  const pendingSetup = workspaceSetupPromises.get(ws.workspaceUri);
-  if (pendingSetup) {
-    await pendingSetup.catch(() => { });
-  }
+  await waitForChangeTrackingSetup(ws.workspaceUri);
 
   const staleTracking = workspaceMap.get(ws.workspaceUri);
   if (staleTracking) {
@@ -325,7 +324,8 @@ export async function pushNewWorkspace(context: ExtensionContext, ws: CopilotStu
 }
 
 async function setupChangeTracking(ws: CopilotStudioWorkspace, context: ExtensionContext): Promise<WorkspaceScm> {
-  const { displayName, syncInfo, workspaceUri } = ws;
+  const { displayName, workspaceUri } = ws;
+  const synchronizer = getOrAddSynchronizer(ws);
 
   // Check if Agent Changes view is enabled - if so, don't create SCM UI
   // NOTE: useAgentChangesView setting has been removed. Always use Agent Changes view (never create SCM).
@@ -398,10 +398,6 @@ async function setupChangeTracking(ws: CopilotStudioWorkspace, context: Extensio
     };
   }
 
-  // Tracks if any remote change fetch has succeeded for this workspace instance
-  let remoteHadSuccess = false;
-  let remoteChangeInFlight: Promise<void> | undefined;
-
   const setLocalChanges = (changes: Change[]): void => {
     const resources = mapResources(changes, localCommandController);
     if (localChangeGroup) {
@@ -421,10 +417,19 @@ async function setupChangeTracking(ws: CopilotStudioWorkspace, context: Extensio
     fileDecorationChangeEmitter?.fire(changedUris);
   };
 
+  const setRemoteChanges = (changes: Change[]): void => {
+    const resources = mapResources(changes, remoteCommandController);
+    if (remoteChangeGroup) {
+      remoteChangeGroup.resourceStates = resources;
+    } else {
+      remoteChangesStore = resources;
+    }
+  };
+
   const result: WorkspaceScm = {
     workspace: ws,
     onLocalChange: async () => {
-      if (!syncInfo || !syncInfo.dataverseEndpoint) {
+      if (!synchronizer.workspace.syncInfo?.dataverseEndpoint) {
         return;
       }
       try {
@@ -441,45 +446,13 @@ async function setupChangeTracking(ws: CopilotStudioWorkspace, context: Extensio
       }
     },
     onRemoteChange: async () => {
-      if (!syncInfo || !syncInfo.dataverseEndpoint) {
-        return;
-      }
-      if (remoteChangeInFlight) {
-        return remoteChangeInFlight;
-      }
-      remoteChangeInFlight = (async () => {
-        try {
-          const request: SyncRequest = {
-            ...await buildLspRequestPayload(syncInfo),
-            workspaceUri
-          };
-          const remoteChanges = await fetchChanges<SyncRequest>(LspMethods.GET_REMOTE_CHANGES, request);
-          const allRemoteChanges = [...remoteChanges];
-          const resources = mapResources(allRemoteChanges, remoteCommandController);
-
-          if (remoteChangeGroup) {
-            remoteChangeGroup.resourceStates = resources;
-          } else {
-            remoteChangesStore = resources;
-          }
-          remoteHadSuccess = true;
-        } catch (error) {
-          if (remoteHadSuccess) {
-            logger.logError(TelemetryEventsKeys.SyncWorkspaceError, undefined, {
-              message: 'onRemoteChange failed after success',
-              error,
-            });
-          }
-          // Swallow to avoid aborting setup; remote can retry later.
-        }
-      })();
-      try {
-        await remoteChangeInFlight;
-      } finally {
-        remoteChangeInFlight = undefined;
+      const { syncInfo } = synchronizer.workspace;
+      if (syncInfo?.dataverseEndpoint) {
+        setRemoteChanges(await fetchChanges<SyncRequest>(LspMethods.GET_REMOTE_CHANGES, { ...await buildLspRequestPayload(syncInfo), workspaceUri }));
       }
     },
     setLocalChanges,
+    setRemoteChanges,
     getLocalChanges: () => {
       return localChangeGroup ? localChangeGroup.resourceStates as Resource[] : localChangesStore;
     },
@@ -496,22 +469,11 @@ async function setupChangeTracking(ws: CopilotStudioWorkspace, context: Extensio
     }
   };
 
-  const synchronizer = getOrAddSynchronizer(ws);
   let lastOperation: SyncState = SyncState.Idle;
-  synchronizer.subscribe(async (state) => {
-    if (state === SyncState.Idle) {
-      if (lastOperation === SyncState.Pulling || lastOperation === SyncState.Pushing) {
-        if (remoteChangeGroup) {
-          remoteChangeGroup.resourceStates = [];
-        } else {
-          remoteChangesStore = [];
-        }
-        refreshAgentChangesTree();
-      } else if (lastOperation === SyncState.Fetching && synchronizer.lastOperationSucceeded) {
-        // Note: Because we dont emit the sync results; we end up re-fetching the changes
-        await result.onRemoteChange();
-        refreshAgentChangesTree();
-      }
+  synchronizer.subscribe((state) => {
+    if (state === SyncState.Idle && (lastOperation === SyncState.Pulling || lastOperation === SyncState.Pushing)) {
+      setRemoteChanges([]);
+      refreshAgentChangesTree();
     }
 
     lastOperation = state;
